@@ -7710,15 +7710,33 @@ typedef struct {
 static bool id_list_contains(const stop_list *ids, const char *id);
 static void id_list_push_unique(stop_list *ids, const char *id);
 
-struct server {
-    ds4_engine *engine;
+/* One live inference timeline: a session (engine KV/graph state) plus the
+ * server-side live continuation state that describes its frontier.  With
+ * --sessions N the server keeps a pool of these so interleaved conversations
+ * each keep their KV resident instead of round-tripping through the disk
+ * cache.  Only the worker thread mutates slots; parse-time readers go through
+ * the tool_mu-guarded helpers, which scan every slot.  The kvstore's
+ * per-timeline continued_last_store_tokens counter is swapped in/out on slot
+ * bind, since the disk cache itself stays shared. */
+typedef struct {
     ds4_session *session;
-    int default_tokens;
-    kv_disk_cache kv;
-    tool_memory tool_mem;
     live_tool_state responses_live;
     live_tool_state anthropic_live;
     visible_live_state thinking_live;
+    int continued_last_store_tokens;
+    uint64_t last_used;
+} session_slot;
+
+struct server {
+    ds4_engine *engine;
+    session_slot *slots;
+    int nslots;
+    session_slot *cur;
+    int ctx_size;
+    uint64_t slot_clock;
+    int default_tokens;
+    kv_disk_cache kv;
+    tool_memory tool_mem;
     bool disable_exact_dsml_tool_replay;
     bool enable_cors;
     pthread_mutex_t tool_mu;
@@ -7977,18 +7995,18 @@ static void visible_live_free(visible_live_state *st) {
 static void thinking_live_clear(server *s) {
     if (!s) return;
     pthread_mutex_lock(&s->tool_mu);
-    visible_live_clear_locked(&s->thinking_live);
+    visible_live_clear_locked(&s->cur->thinking_live);
     pthread_mutex_unlock(&s->tool_mu);
 }
 
 static void thinking_live_remember(server *s, const char *visible_text) {
     if (!s || !visible_text || !visible_text[0]) return;
     pthread_mutex_lock(&s->tool_mu);
-    visible_live_clear_locked(&s->thinking_live);
-    s->thinking_live.visible_text = xstrdup(visible_text);
-    s->thinking_live.visible_len = strlen(visible_text);
-    s->thinking_live.live_tokens = ds4_session_pos(s->session);
-    s->thinking_live.valid = true;
+    visible_live_clear_locked(&s->cur->thinking_live);
+    s->cur->thinking_live.visible_text = xstrdup(visible_text);
+    s->cur->thinking_live.visible_len = strlen(visible_text);
+    s->cur->thinking_live.live_tokens = ds4_session_pos(s->cur->session);
+    s->cur->thinking_live.valid = true;
     pthread_mutex_unlock(&s->tool_mu);
 }
 
@@ -7996,50 +8014,58 @@ static void responses_live_remember(server *s, const char *visible_text,
                                     const tool_calls *calls) {
     if (!s || !visible_text || !visible_text[0]) return;
     pthread_mutex_lock(&s->tool_mu);
-    live_tool_state_clear_locked(&s->responses_live);
-    s->responses_live.visible_text = xstrdup(visible_text);
-    s->responses_live.visible_len = strlen(visible_text);
+    live_tool_state_clear_locked(&s->cur->responses_live);
+    s->cur->responses_live.visible_text = xstrdup(visible_text);
+    s->cur->responses_live.visible_len = strlen(visible_text);
     if (calls) {
         for (int i = 0; i < calls->len; i++) {
-            id_list_push_unique(&s->responses_live.call_ids, calls->v[i].id);
+            id_list_push_unique(&s->cur->responses_live.call_ids, calls->v[i].id);
         }
     }
-    s->responses_live.live_tokens = ds4_session_pos(s->session);
-    s->responses_live.valid = true;
+    s->cur->responses_live.live_tokens = ds4_session_pos(s->cur->session);
+    s->cur->responses_live.valid = true;
     pthread_mutex_unlock(&s->tool_mu);
 }
 
 static void anthropic_live_remember(server *s, const tool_calls *calls) {
     if (!s || !calls || calls->len == 0) return;
     pthread_mutex_lock(&s->tool_mu);
-    live_tool_state_clear_locked(&s->anthropic_live);
+    live_tool_state_clear_locked(&s->cur->anthropic_live);
     for (int i = 0; i < calls->len; i++) {
-        id_list_push_unique(&s->anthropic_live.call_ids, calls->v[i].id);
+        id_list_push_unique(&s->cur->anthropic_live.call_ids, calls->v[i].id);
     }
-    s->anthropic_live.live_tokens = ds4_session_pos(s->session);
-    s->anthropic_live.valid = s->anthropic_live.call_ids.len > 0;
+    s->cur->anthropic_live.live_tokens = ds4_session_pos(s->cur->session);
+    s->cur->anthropic_live.valid = s->cur->anthropic_live.call_ids.len > 0;
     pthread_mutex_unlock(&s->tool_mu);
 }
 
 static void responses_live_clear(server *s) {
     if (!s) return;
     pthread_mutex_lock(&s->tool_mu);
-    live_tool_state_clear_locked(&s->responses_live);
+    live_tool_state_clear_locked(&s->cur->responses_live);
     pthread_mutex_unlock(&s->tool_mu);
 }
 
 static void anthropic_live_clear(server *s) {
     if (!s) return;
     pthread_mutex_lock(&s->tool_mu);
-    live_tool_state_clear_locked(&s->anthropic_live);
+    live_tool_state_clear_locked(&s->cur->anthropic_live);
     pthread_mutex_unlock(&s->tool_mu);
 }
 
+/* Parse-time evidence checks.  These run on client threads and only answer
+ * "does ANY live timeline know this call id"; generate_job() later verifies
+ * the bound slot's frontier before trusting the continuation, so a slot that
+ * gets replaced between parse and execution degrades to prefix matching or a
+ * 409, exactly as before. */
 static bool responses_live_has_call_id(server *s, const char *id) {
     if (!s || !id || !id[0]) return false;
     pthread_mutex_lock(&s->tool_mu);
-    bool found = s->responses_live.valid &&
-                 id_list_contains(&s->responses_live.call_ids, id);
+    bool found = false;
+    for (int i = 0; i < s->nslots && !found; i++) {
+        found = s->slots[i].responses_live.valid &&
+                id_list_contains(&s->slots[i].responses_live.call_ids, id);
+    }
     pthread_mutex_unlock(&s->tool_mu);
     return found;
 }
@@ -8047,8 +8073,11 @@ static bool responses_live_has_call_id(server *s, const char *id) {
 static bool anthropic_live_has_call_id(server *s, const char *id) {
     if (!s || !id || !id[0]) return false;
     pthread_mutex_lock(&s->tool_mu);
-    bool found = s->anthropic_live.valid &&
-                 id_list_contains(&s->anthropic_live.call_ids, id);
+    bool found = false;
+    for (int i = 0; i < s->nslots && !found; i++) {
+        found = s->slots[i].anthropic_live.valid &&
+                id_list_contains(&s->slots[i].anthropic_live.call_ids, id);
+    }
     pthread_mutex_unlock(&s->tool_mu);
     return found;
 }
@@ -8057,11 +8086,11 @@ static bool responses_live_matches_request(server *s, const stop_list *ids,
                                            int live_tokens) {
     if (!s || !ids || ids->len == 0) return false;
     pthread_mutex_lock(&s->tool_mu);
-    bool ok = s->responses_live.valid &&
-              s->responses_live.live_tokens == live_tokens &&
-              s->responses_live.call_ids.len == ids->len;
+    bool ok = s->cur->responses_live.valid &&
+              s->cur->responses_live.live_tokens == live_tokens &&
+              s->cur->responses_live.call_ids.len == ids->len;
     for (int i = 0; ok && i < ids->len; i++) {
-        ok = id_list_contains(&s->responses_live.call_ids, ids->v[i]);
+        ok = id_list_contains(&s->cur->responses_live.call_ids, ids->v[i]);
     }
     pthread_mutex_unlock(&s->tool_mu);
     return ok;
@@ -8071,11 +8100,11 @@ static bool anthropic_live_matches_request(server *s, const stop_list *ids,
                                            int live_tokens) {
     if (!s || !ids || ids->len == 0) return false;
     pthread_mutex_lock(&s->tool_mu);
-    bool ok = s->anthropic_live.valid &&
-              s->anthropic_live.live_tokens == live_tokens &&
-              s->anthropic_live.call_ids.len == ids->len;
+    bool ok = s->cur->anthropic_live.valid &&
+              s->cur->anthropic_live.live_tokens == live_tokens &&
+              s->cur->anthropic_live.call_ids.len == ids->len;
     for (int i = 0; ok && i < ids->len; i++) {
-        ok = id_list_contains(&s->anthropic_live.call_ids, ids->v[i]);
+        ok = id_list_contains(&s->cur->anthropic_live.call_ids, ids->v[i]);
     }
     pthread_mutex_unlock(&s->tool_mu);
     return ok;
@@ -8710,7 +8739,7 @@ static bool kv_cache_store_live_prefix_text(server *s, const ds4_tokens *tokens,
                                             const char *cache_text_key) {
     char err[160] = {0};
     ds4_kvstore_trailer_hooks hooks = kv_cache_tool_map_hooks(s, NULL);
-    return ds4_kvstore_store_live_prefix_text(&s->kv, s->engine, s->session,
+    return ds4_kvstore_store_live_prefix_text(&s->kv, s->engine, s->cur->session,
                                               tokens, store_len, reason,
                                               cache_text_override,
                                               cache_text_ext,
@@ -8725,27 +8754,27 @@ static bool kv_cache_store_live_prefix(server *s, const ds4_tokens *tokens,
 }
 
 static void kv_cache_store_current(server *s, const char *reason) {
-    const ds4_tokens *tokens = ds4_session_tokens(s->session);
+    const ds4_tokens *tokens = ds4_session_tokens(s->cur->session);
     if (!tokens) return;
 
     char *visible_text = NULL;
     uint8_t visible_ext = 0;
     const char *visible_key = NULL;
     pthread_mutex_lock(&s->tool_mu);
-    if (s->responses_live.valid &&
-        s->responses_live.live_tokens == tokens->len &&
-        s->responses_live.visible_text &&
-        s->responses_live.visible_text[0])
+    if (s->cur->responses_live.valid &&
+        s->cur->responses_live.live_tokens == tokens->len &&
+        s->cur->responses_live.visible_text &&
+        s->cur->responses_live.visible_text[0])
     {
-        visible_text = xstrdup(s->responses_live.visible_text);
+        visible_text = xstrdup(s->cur->responses_live.visible_text);
         visible_ext = KV_EXT_RESPONSES_VISIBLE;
         visible_key = "responses-visible";
-    } else if (s->thinking_live.valid &&
-               s->thinking_live.live_tokens == tokens->len &&
-               s->thinking_live.visible_text &&
-               s->thinking_live.visible_text[0])
+    } else if (s->cur->thinking_live.valid &&
+               s->cur->thinking_live.live_tokens == tokens->len &&
+               s->cur->thinking_live.visible_text &&
+               s->cur->thinking_live.visible_text[0])
     {
-        visible_text = xstrdup(s->thinking_live.visible_text);
+        visible_text = xstrdup(s->cur->thinking_live.visible_text);
         visible_ext = KV_EXT_THINKING_VISIBLE;
         visible_key = "thinking-visible";
     }
@@ -8791,12 +8820,12 @@ static void kv_cache_discard_failed_disk_entry(server *s, const char *path) {
                    path, strerror(errno));
     }
     s->kv.continued_last_store_tokens = 0;
-    ds4_session_invalidate(s->session);
+    ds4_session_invalidate(s->cur->session);
 }
 
 static void kv_cache_maybe_store_continued(server *s) {
     kv_disk_cache *kc = &s->kv;
-    const ds4_tokens *tokens = ds4_session_tokens(s->session);
+    const ds4_tokens *tokens = ds4_session_tokens(s->cur->session);
     if (!tokens) return;
     const int target = kv_cache_continued_store_target(kc, tokens->len);
     if (target == 0) return;
@@ -8821,7 +8850,7 @@ static int kv_cache_try_load_text(server *s, const char *prompt_text,
     if (loaded_ext_flags_out) *loaded_ext_flags_out = 0;
     ds4_kvstore_load_result lr = {0};
     ds4_kvstore_trailer_hooks hooks = kv_cache_tool_map_hooks(s, NULL);
-    int loaded = ds4_kvstore_try_load_text(&s->kv, s->engine, s->session,
+    int loaded = ds4_kvstore_try_load_text(&s->kv, s->engine, s->cur->session,
                                            prompt_text, effective_prompt, &lr,
                                            &hooks, responses_protocol);
     if (loaded > 0) {
@@ -8846,7 +8875,7 @@ static int kv_cache_try_load(server *s, const request *req,
 static int live_text_prefix_prompt(server *s, const request *req,
                                    ds4_tokens *effective_prompt) {
     if (!s || !req || !req->prompt_text || !effective_prompt) return 0;
-    const ds4_tokens *live_tokens = ds4_session_tokens(s->session);
+    const ds4_tokens *live_tokens = ds4_session_tokens(s->cur->session);
     if (!live_tokens || live_tokens->len <= 0) return 0;
 
     size_t live_text_len = 0;
@@ -8886,7 +8915,7 @@ static int responses_live_continuation_prompt(server *s, const request *req,
     if (!responses_live_matches_request(s, &req->responses_live_call_ids,
                                         live_pos)) return 0;
 
-    const ds4_tokens *live_tokens = ds4_session_tokens(s->session);
+    const ds4_tokens *live_tokens = ds4_session_tokens(s->cur->session);
     if (!live_tokens || live_tokens->len != live_pos) return 0;
 
     build_prompt_from_exact_prefix_and_text_suffix(
@@ -8912,7 +8941,7 @@ static int anthropic_live_continuation_prompt(server *s, const request *req,
     if (!anthropic_live_matches_request(s, &req->anthropic_live_call_ids,
                                         live_pos)) return 0;
 
-    const ds4_tokens *live_tokens = ds4_session_tokens(s->session);
+    const ds4_tokens *live_tokens = ds4_session_tokens(s->cur->session);
     if (!live_tokens || live_tokens->len != live_pos) return 0;
 
     build_prompt_from_exact_prefix_and_text_suffix(
@@ -8944,18 +8973,18 @@ static int responses_live_visible_prefix_prompt(server *s, const request *req,
     const size_t prompt_len = strlen(req->prompt_text);
     size_t visible_len = 0;
     pthread_mutex_lock(&s->tool_mu);
-    bool ok = s->responses_live.valid &&
-              s->responses_live.live_tokens == live_pos &&
-              s->responses_live.visible_text &&
-              s->responses_live.visible_len < prompt_len &&
+    bool ok = s->cur->responses_live.valid &&
+              s->cur->responses_live.live_tokens == live_pos &&
+              s->cur->responses_live.visible_text &&
+              s->cur->responses_live.visible_len < prompt_len &&
               byte_prefix_match(req->prompt_text, prompt_len,
-                                s->responses_live.visible_text,
-                                s->responses_live.visible_len);
-    if (ok) visible_len = s->responses_live.visible_len;
+                                s->cur->responses_live.visible_text,
+                                s->cur->responses_live.visible_len);
+    if (ok) visible_len = s->cur->responses_live.visible_len;
     pthread_mutex_unlock(&s->tool_mu);
     if (!ok) return 0;
 
-    const ds4_tokens *live_tokens = ds4_session_tokens(s->session);
+    const ds4_tokens *live_tokens = ds4_session_tokens(s->cur->session);
     if (!live_tokens || live_tokens->len != live_pos) return 0;
 
     build_prompt_from_exact_prefix_and_text_suffix(
@@ -8986,18 +9015,18 @@ static int thinking_live_visible_prefix_prompt(server *s, const request *req,
     const size_t prompt_len = strlen(req->prompt_text);
     size_t visible_len = 0;
     pthread_mutex_lock(&s->tool_mu);
-    bool ok = s->thinking_live.valid &&
-              s->thinking_live.live_tokens == live_pos &&
-              s->thinking_live.visible_text &&
-              s->thinking_live.visible_len < prompt_len &&
+    bool ok = s->cur->thinking_live.valid &&
+              s->cur->thinking_live.live_tokens == live_pos &&
+              s->cur->thinking_live.visible_text &&
+              s->cur->thinking_live.visible_len < prompt_len &&
               byte_prefix_match(req->prompt_text, prompt_len,
-                                s->thinking_live.visible_text,
-                                s->thinking_live.visible_len);
-    if (ok) visible_len = s->thinking_live.visible_len;
+                                s->cur->thinking_live.visible_text,
+                                s->cur->thinking_live.visible_len);
+    if (ok) visible_len = s->cur->thinking_live.visible_len;
     pthread_mutex_unlock(&s->tool_mu);
     if (!ok) return 0;
 
-    const ds4_tokens *live_tokens = ds4_session_tokens(s->session);
+    const ds4_tokens *live_tokens = ds4_session_tokens(s->cur->session);
     if (!live_tokens || live_tokens->len != live_pos) return 0;
 
     build_prompt_from_exact_prefix_and_text_suffix(
@@ -9468,7 +9497,7 @@ static int chat_think_tool_recovery(server *s,
     ds4_tokens toks = {0};
     ds4_tokenize_rendered_chat(s->engine, inject, &toks);
 
-    const int room = ds4_session_ctx(s->session) - ds4_session_pos(s->session);
+    const int room = ds4_session_ctx(s->cur->session) - ds4_session_pos(s->cur->session);
     if (toks.len <= 0 ||
         toks.len >= room ||
         *completion + toks.len >= max_tokens) {
@@ -9481,7 +9510,7 @@ static int chat_think_tool_recovery(server *s,
     }
 
     for (int i = 0; i < toks.len; i++) {
-        if (ds4_session_eval(s->session, toks.v[i], err, errlen) != 0) {
+        if (ds4_session_eval(s->cur->session, toks.v[i], err, errlen) != 0) {
             ds4_tokens_free(&toks);
             return -1;
         }
@@ -9554,7 +9583,7 @@ static bool append_rendered_suffix_to_live_session(server *s, const char *suffix
                                                    char *err, size_t errlen) {
     if (tokens_appended) *tokens_appended = 0;
     if (!s || !suffix || !suffix[0]) return true;
-    const ds4_tokens *live = ds4_session_tokens(s->session);
+    const ds4_tokens *live = ds4_session_tokens(s->cur->session);
     if (!live) {
         if (err && errlen) snprintf(err, errlen, "live session is unavailable");
         return false;
@@ -9562,10 +9591,10 @@ static bool append_rendered_suffix_to_live_session(server *s, const char *suffix
 
     ds4_tokens target = {0};
     build_prompt_from_exact_prefix_and_text_suffix(s->engine, live, suffix, &target);
-    const int before = ds4_session_pos(s->session);
-    bool ok = ds4_session_sync(s->session, &target, err, errlen) == 0;
+    const int before = ds4_session_pos(s->cur->session);
+    bool ok = ds4_session_sync(s->cur->session, &target, err, errlen) == 0;
     if (ok && tokens_appended) {
-        int delta = ds4_session_pos(s->session) - before;
+        int delta = ds4_session_pos(s->cur->session) - before;
         *tokens_appended = delta > 0 ? delta : 0;
     }
     ds4_tokens_free(&target);
@@ -9806,10 +9835,10 @@ static void remember_thinking_checkpoint(server *s, const job *j, const char *ct
     thinking_live_remember(s, visible);
     server_log(DS4_LOG_KVCACHE,
                "ds4-server: thinking live checkpoint remembered ctx=%s live=%d visible=%zu",
-               ctx, ds4_session_pos(s->session), strlen(visible));
+               ctx, ds4_session_pos(s->cur->session), strlen(visible));
     trace_event(s, trace_id,
                 "thinking live checkpoint remembered: live=%d visible=%zu",
-                ds4_session_pos(s->session), strlen(visible));
+                ds4_session_pos(s->cur->session), strlen(visible));
     free(visible);
 }
 
@@ -9831,12 +9860,12 @@ static void canonicalize_tool_checkpoint(server *s, const job *j, const char *ct
 
     ds4_tokens canonical = {0};
     ds4_tokenize_rendered_chat(s->engine, rendered.ptr ? rendered.ptr : "", &canonical);
-    const int live_len = ds4_session_pos(s->session);
-    const int common = ds4_session_common_prefix(s->session, &canonical);
+    const int live_len = ds4_session_pos(s->cur->session);
+    const int common = ds4_session_common_prefix(s->cur->session, &canonical);
     if (common == live_len && canonical.len == live_len) goto done;
 
     size_t live_text_len = 0;
-    char *live_text = render_tokens_text(s->engine, ds4_session_tokens(s->session), &live_text_len);
+    char *live_text = render_tokens_text(s->engine, ds4_session_tokens(s->cur->session), &live_text_len);
     if (live_text_len == rendered.len &&
         (live_text_len == 0 || memcmp(live_text, rendered.ptr, live_text_len) == 0))
     {
@@ -9857,7 +9886,7 @@ static void canonicalize_tool_checkpoint(server *s, const job *j, const char *ct
 
     char err[160] = {0};
     ds4_session_rewrite_result rr =
-        ds4_session_rewrite_from_common(s->session, &canonical, common,
+        ds4_session_rewrite_from_common(s->cur->session, &canonical, common,
                                         err, sizeof(err));
     if (rr == DS4_SESSION_REWRITE_OK) {
         server_log(DS4_LOG_KVCACHE,
@@ -9875,7 +9904,7 @@ static void canonicalize_tool_checkpoint(server *s, const job *j, const char *ct
         ds4_tokens effective = {0};
         int loaded = kv_cache_try_load_text(s, rendered.ptr ? rendered.ptr : "",
                                             &effective, &path, NULL, false);
-        if (loaded == 0) ds4_session_invalidate(s->session);
+        if (loaded == 0) ds4_session_invalidate(s->cur->session);
 
         char sync_err[160] = {0};
         const ds4_tokens *sync_prompt = loaded > 0 ? &effective : &canonical;
@@ -9921,11 +9950,11 @@ static void canonicalize_tool_checkpoint(server *s, const job *j, const char *ct
             .headers_sent = true,
         };
         snprintf(rebuild_progress.ctx, sizeof(rebuild_progress.ctx), "%s", rebuild_ctx);
-        ds4_session_set_progress(s->session, server_progress_cb, &rebuild_progress);
-        ds4_session_set_display_progress(s->session, server_progress_cb, &rebuild_progress);
-        if (ds4_session_sync(s->session, sync_prompt, sync_err, sizeof(sync_err)) == 0) {
-            ds4_session_set_progress(s->session, NULL, NULL);
-            ds4_session_set_display_progress(s->session, NULL, NULL);
+        ds4_session_set_progress(s->cur->session, server_progress_cb, &rebuild_progress);
+        ds4_session_set_display_progress(s->cur->session, server_progress_cb, &rebuild_progress);
+        if (ds4_session_sync(s->cur->session, sync_prompt, sync_err, sizeof(sync_err)) == 0) {
+            ds4_session_set_progress(s->cur->session, NULL, NULL);
+            ds4_session_set_display_progress(s->cur->session, NULL, NULL);
             const double rebuild_sec = now_sec() - rebuild_t0;
             if (loaded > 0) {
                 server_log(DS4_LOG_KVCACHE,
@@ -9943,8 +9972,8 @@ static void canonicalize_tool_checkpoint(server *s, const job *j, const char *ct
                             common, live_len, canonical.len, err);
             }
         } else {
-            ds4_session_set_progress(s->session, NULL, NULL);
-            ds4_session_set_display_progress(s->session, NULL, NULL);
+            ds4_session_set_progress(s->cur->session, NULL, NULL);
+            ds4_session_set_display_progress(s->cur->session, NULL, NULL);
             server_log(DS4_LOG_KVCACHE,
                        "ds4-server: tool checkpoint rebuild failed ctx=%s request_ctx=%s source=%s cached=%d replay=%d target=%d error=\"%s\"",
                        rebuild_ctx, ctx, source, loaded, replay_tokens,
@@ -9976,6 +10005,142 @@ static bool should_canonicalize_tool_checkpoint(const server *s, const tool_call
     return true;
 }
 
+/* Bind a slot as the worker's current timeline.  The disk kvstore is shared
+ * across slots but carries one per-timeline continued-store counter, so the
+ * counter is swapped through the slot on every switch.  Worker thread only. */
+static void server_bind_slot(server *s, session_slot *slot) {
+    if (s->cur != slot) {
+        s->cur->continued_last_store_tokens = s->kv.continued_last_store_tokens;
+        s->cur = slot;
+        s->kv.continued_last_store_tokens = slot->continued_last_store_tokens;
+    }
+    slot->last_used = ++s->slot_clock;
+}
+
+/* Choose which live timeline should serve this request.
+ *
+ * This is a heuristic, not a correctness boundary: whatever slot is chosen,
+ * generate_job()'s existing match ladder verifies it and falls back to the
+ * disk cache or a cold prefill, so a wrong pick costs a restore, never a
+ * wrong answer.  Selection prefers, in order:
+ *
+ *   1. a slot whose live tool-call ids match the request's continuation
+ *      evidence (protocol-native tool loops),
+ *   2. a slot whose token frontier is an exact prefix of the prompt (a
+ *      conversation continuing normally),
+ *   3. a slot whose remembered visible text is a byte prefix of the prompt
+ *      (thinking mode, where hidden tokens make token matching impossible),
+ *   4. an unused slot (created lazily),
+ *   5. the least recently used slot, whose state the ladder will persist to
+ *      disk before replacing.
+ *
+ * Partial token overlap is deliberately NOT a match: every conversation
+ * shares the system prompt, so overlap alone would clobber another user's
+ * timeline instead of taking a free slot; a branched/edited conversation
+ * instead lands on a free or LRU slot and restores its own disk snapshot. */
+static session_slot *server_pick_slot(server *s, const job *j) {
+    if (s->nslots == 1) return &s->slots[0];
+
+    const request *req = &j->req;
+    session_slot *evidence = NULL;
+    pthread_mutex_lock(&s->tool_mu);
+    for (int i = 0; i < s->nslots && !evidence; i++) {
+        session_slot *sl = &s->slots[i];
+        for (int k = 0; k < req->responses_live_call_ids.len && !evidence; k++) {
+            if (sl->responses_live.valid &&
+                id_list_contains(&sl->responses_live.call_ids,
+                                 req->responses_live_call_ids.v[k]))
+                evidence = sl;
+        }
+        for (int k = 0; k < req->anthropic_live_call_ids.len && !evidence; k++) {
+            if (sl->anthropic_live.valid &&
+                id_list_contains(&sl->anthropic_live.call_ids,
+                                 req->anthropic_live_call_ids.v[k]))
+                evidence = sl;
+        }
+    }
+    pthread_mutex_unlock(&s->tool_mu);
+    if (evidence && evidence->session) return evidence;
+
+    session_slot *best = NULL;
+    int best_pos = 0;
+    for (int i = 0; i < s->nslots; i++) {
+        session_slot *sl = &s->slots[i];
+        if (!sl->session) continue;
+        const int pos = ds4_session_pos(sl->session);
+        if (pos <= 0 || j->req.prompt.len < pos) continue;
+        if (ds4_session_common_prefix(sl->session, &j->req.prompt) != pos)
+            continue;
+        if (!best || pos > best_pos) {
+            best = sl;
+            best_pos = pos;
+        }
+    }
+    if (best) return best;
+
+    if (req->prompt_text) {
+        const size_t prompt_len = strlen(req->prompt_text);
+        size_t best_len = 0;
+        pthread_mutex_lock(&s->tool_mu);
+        for (int i = 0; i < s->nslots; i++) {
+            session_slot *sl = &s->slots[i];
+            if (!sl->session) continue;
+            const int pos = ds4_session_pos(sl->session);
+            const visible_live_state *th = &sl->thinking_live;
+            if (th->valid && th->live_tokens == pos && th->visible_text &&
+                th->visible_len < prompt_len && th->visible_len > best_len &&
+                byte_prefix_match(req->prompt_text, prompt_len,
+                                  th->visible_text, th->visible_len))
+            {
+                best = sl;
+                best_len = th->visible_len;
+            }
+            const live_tool_state *rl = &sl->responses_live;
+            if (rl->valid && rl->live_tokens == pos && rl->visible_text &&
+                rl->visible_len < prompt_len && rl->visible_len > best_len &&
+                byte_prefix_match(req->prompt_text, prompt_len,
+                                  rl->visible_text, rl->visible_len))
+            {
+                best = sl;
+                best_len = rl->visible_len;
+            }
+        }
+        pthread_mutex_unlock(&s->tool_mu);
+        if (best) return best;
+    }
+
+    /* An allocated but never-used session (e.g. slot 0 right after boot) is
+     * as good as a free slot; take it before allocating another graph. */
+    for (int i = 0; i < s->nslots; i++) {
+        session_slot *sl = &s->slots[i];
+        if (sl->session && ds4_session_pos(sl->session) == 0) return sl;
+    }
+
+    for (int i = 0; i < s->nslots; i++) {
+        if (s->slots[i].session) continue;
+        if (ds4_session_create(&s->slots[i].session, s->engine,
+                               s->ctx_size) == 0)
+        {
+            server_log(DS4_LOG_DEFAULT,
+                       "ds4-server: created session slot %d/%d", i + 1,
+                       s->nslots);
+            return &s->slots[i];
+        }
+        server_log(DS4_LOG_WARNING,
+                   "ds4-server: failed to create session slot %d, reusing LRU",
+                   i + 1);
+        break;
+    }
+
+    session_slot *lru = NULL;
+    for (int i = 0; i < s->nslots; i++) {
+        session_slot *sl = &s->slots[i];
+        if (!sl->session) continue;
+        if (!lru || sl->last_used < lru->last_used) lru = sl;
+    }
+    return lru ? lru : &s->slots[0];
+}
+
 /* Execute one request on the worker-owned session.
  *
  * Clients resend full prompts as text.  The worker first tries the old exact
@@ -9991,10 +10156,11 @@ static bool should_canonicalize_tool_checkpoint(const server *s, const tool_call
 static void generate_job(server *s, job *j) {
     char err[160];
     err[0] = '\0';
-    const int old_pos = ds4_session_pos(s->session);
-    const int common = ds4_session_common_prefix(s->session, &j->req.prompt);
+    server_bind_slot(s, server_pick_slot(s, j));
+    const int old_pos = ds4_session_pos(s->cur->session);
+    const int common = ds4_session_common_prefix(s->cur->session, &j->req.prompt);
     trace_cache_diag cache_diag = {0};
-    trace_cache_capture(&cache_diag, ds4_session_tokens(s->session),
+    trace_cache_capture(&cache_diag, ds4_session_tokens(s->cur->session),
                         &j->req.prompt, old_pos, common);
     ds4_tokens effective_prompt = {0};
     const ds4_tokens *prompt_for_sync = &j->req.prompt;
@@ -10190,8 +10356,8 @@ static void generate_job(server *s, job *j) {
                ctx_span,
                req_flags[0] ? " " : "",
                req_flags);
-    ds4_session_set_progress(s->session, server_progress_cb, &progress);
-    ds4_session_set_display_progress(s->session, server_progress_cb, &progress);
+    ds4_session_set_progress(s->cur->session, server_progress_cb, &progress);
+    ds4_session_set_display_progress(s->cur->session, server_progress_cb, &progress);
 
     int cold_store_len = 0;
     if (cached == 0 &&
@@ -10224,11 +10390,11 @@ static void generate_job(server *s, job *j) {
     {
         ds4_tokens prefix = {0};
         tokens_copy_prefix(&prefix, prompt_for_sync, cold_store_len);
-        if (ds4_session_sync(s->session, &prefix, err, sizeof(err)) != 0) {
+        if (ds4_session_sync(s->cur->session, &prefix, err, sizeof(err)) != 0) {
             ds4_tokens_free(&prefix);
             ds4_tokens_free(&effective_prompt);
-            ds4_session_set_progress(s->session, NULL, NULL);
-            ds4_session_set_display_progress(s->session, NULL, NULL);
+            ds4_session_set_progress(s->cur->session, NULL, NULL);
+            ds4_session_set_display_progress(s->cur->session, NULL, NULL);
             kv_cache_restore_suppressed_continued(&s->kv, suppressed_continued_last,
                                                   cold_store_len);
             kv_cache_discard_failed_disk_entry(s, disk_cache_path);
@@ -10248,10 +10414,10 @@ static void generate_job(server *s, job *j) {
         ds4_tokens_free(&prefix);
     }
 
-    if (ds4_session_sync(s->session, prompt_for_sync, err, sizeof(err)) != 0) {
+    if (ds4_session_sync(s->cur->session, prompt_for_sync, err, sizeof(err)) != 0) {
         ds4_tokens_free(&effective_prompt);
-        ds4_session_set_progress(s->session, NULL, NULL);
-        ds4_session_set_display_progress(s->session, NULL, NULL);
+        ds4_session_set_progress(s->cur->session, NULL, NULL);
+        ds4_session_set_display_progress(s->cur->session, NULL, NULL);
         kv_cache_restore_suppressed_continued(&s->kv, suppressed_continued_last,
                                               cold_store_len);
         kv_cache_discard_failed_disk_entry(s, disk_cache_path);
@@ -10266,8 +10432,8 @@ static void generate_job(server *s, job *j) {
     if (!responses_live_continuation) responses_live_clear(s);
     if (!anthropic_live_continuation) anthropic_live_clear(s);
     if (!thinking_live_continuation) thinking_live_clear(s);
-    ds4_session_set_progress(s->session, NULL, NULL);
-    ds4_session_set_display_progress(s->session, NULL, NULL);
+    ds4_session_set_progress(s->cur->session, NULL, NULL);
+    ds4_session_set_display_progress(s->cur->session, NULL, NULL);
     kv_cache_maybe_store_continued(s);
     server_log(DS4_LOG_PREFILL,
                "ds4-server: %s ctx=%s%s%s prompt done %.3fs",
@@ -10363,7 +10529,7 @@ decode_again:
     const char *finish = "length";
     int completion = 0;
     int max_tokens = j->req.max_tokens;
-    int room = ds4_session_ctx(s->session) - ds4_session_pos(s->session);
+    int room = ds4_session_ctx(s->cur->session) - ds4_session_pos(s->cur->session);
     bool saw_tool_start = false;
     bool saw_tool_end = false;
     bool saw_orphan_tool_end = false;
@@ -10387,7 +10553,7 @@ decode_again:
     dsml_decode_tracker_init(&dsml_tracker);
 
     while (!g_stop_requested && completion < max_tokens &&
-           ds4_session_pos(s->session) < ds4_session_ctx(s->session)) {
+           ds4_session_pos(s->cur->session) < ds4_session_ctx(s->cur->session)) {
         dsml_decode_state dsml_state = j->req.kind == REQ_CHAT && j->req.has_tools ?
             dsml_tracker.decode : DSML_DECODE_OUTSIDE;
         const bool in_tool_call = dsml_decode_state_is_tool(dsml_state);
@@ -10407,7 +10573,7 @@ decode_again:
         if (in_tool_call && !dsml_decode_state_uses_payload_sampling(dsml_state)) {
             temperature = 0.0f;
         }
-        int token = ds4_session_sample(s->session, temperature, top_k, top_p, min_p, &rng);
+        int token = ds4_session_sample(s->cur->session, temperature, top_k, top_p, min_p, &rng);
         if (token == ds4_token_eos(s->engine)) {
             finish = "stop";
             break;
@@ -10419,7 +10585,7 @@ decode_again:
             ds4_engine_mtp_draft_tokens(s->engine) > 1 &&
             getenv("DS4_MTP_SPEC_DISABLE") == NULL)
         {
-            ntok = ds4_session_eval_speculative_argmax(s->session,
+            ntok = ds4_session_eval_speculative_argmax(s->cur->session,
                                                        token,
                                                        max_tokens - completion,
                                                        ds4_token_eos(s->engine),
@@ -10432,7 +10598,7 @@ decode_again:
                 break;
             }
         } else {
-            if (ds4_session_eval(s->session, token, err, sizeof(err)) != 0) {
+            if (ds4_session_eval(s->cur->session, token, err, sizeof(err)) != 0) {
                 finish = "error";
                 break;
             }
@@ -10616,7 +10782,7 @@ decode_again:
                 finish = "stop";
                 text.len = stop_pos;
                 text.ptr[text.len] = '\0';
-                ds4_session_invalidate(s->session);
+                ds4_session_invalidate(s->cur->session);
                 stop_decode = true;
                 break;
             }
@@ -11210,7 +11376,7 @@ static void append_model_json(buf *b, const server *s, const char *id) {
     append_model_json_values(b,
                              id,
                              ds4_engine_model_name(s->engine),
-                             ds4_session_ctx(s->session),
+                             ds4_session_ctx(s->cur->session),
                              s->default_tokens);
 }
 
@@ -11281,7 +11447,7 @@ static void *client_main(void *arg) {
     request req;
     char err[160];
     bool ok = false;
-    const int ctx_size = ds4_session_ctx(s->session);
+    const int ctx_size = ds4_session_ctx(s->cur->session);
     if (!strcmp(hr.method, "POST") && !strcmp(hr.path, "/v1/messages")) {
         ok = parse_anthropic_request(s->engine, s, hr.body, s->default_tokens,
                                      ctx_size, &req, err, sizeof(err));
@@ -11392,6 +11558,7 @@ typedef struct {
     const char *host;
     int port;
     int ctx_size;
+    int sessions;
     int default_tokens;
     const char *chdir_path;
     const char *trace_path;
@@ -11466,15 +11633,18 @@ static void server_close_resources(server *s) {
     }
     kv_cache_close(&s->kv);
     tool_memory_free(&s->tool_mem);
-    live_tool_state_free(&s->responses_live);
-    live_tool_state_free(&s->anthropic_live);
-    visible_live_free(&s->thinking_live);
+    for (int i = 0; i < s->nslots; i++) {
+        live_tool_state_free(&s->slots[i].responses_live);
+        live_tool_state_free(&s->slots[i].anthropic_live);
+        visible_live_free(&s->slots[i].thinking_live);
+        ds4_session_free(s->slots[i].session);
+    }
+    free(s->slots);
     pthread_mutex_destroy(&s->tool_mu);
     pthread_mutex_destroy(&s->trace_mu);
     pthread_cond_destroy(&s->clients_cv);
     pthread_cond_destroy(&s->cv);
     pthread_mutex_destroy(&s->mu);
-    ds4_session_free(s->session);
     ds4_engine_close(s->engine);
     memset(s, 0, sizeof(*s));
 }
@@ -11521,6 +11691,7 @@ static server_config parse_options(int argc, char **argv) {
         .host = "127.0.0.1",
         .port = 8000,
         .ctx_size = 32768,
+        .sessions = 1,
         .default_tokens = 393216,
         .tool_memory_max_ids = DS4_TOOL_MEMORY_DEFAULT_MAX_IDS,
     };
@@ -11562,6 +11733,12 @@ static server_config parse_options(int argc, char **argv) {
             c.engine.mtp_margin = parse_float_arg(need_arg(&i, argc, argv, arg), arg, 0.0f, 1000.0f);
         } else if (!strcmp(arg, "-c") || !strcmp(arg, "--ctx")) {
             c.ctx_size = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--sessions")) {
+            c.sessions = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+            if (c.sessions < 1 || c.sessions > 16) {
+                fprintf(stderr, "ds4-server: --sessions must be 1..16\n");
+                exit(1);
+            }
         } else if (!strcmp(arg, "-n") || !strcmp(arg, "--tokens")) {
             c.default_tokens = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "-t") || !strcmp(arg, "--threads")) {
@@ -11724,6 +11901,18 @@ int main(int argc, char **argv) {
         return rc;
     }
 
+    if (cfg.sessions > 1 &&
+        cfg.engine.distributed.role != DS4_DISTRIBUTED_NONE)
+    {
+        server_log(DS4_LOG_DEFAULT,
+                   "ds4-server: --sessions > 1 is not supported in distributed mode");
+        ds4_engine_close(engine);
+        return 1;
+    }
+
+    /* Slot 0 gets its session eagerly so startup fails fast if the graph
+     * cannot be allocated; the remaining slots are created lazily on first
+     * use to keep idle memory proportional to actual concurrency. */
     ds4_session *session = NULL;
     if (ds4_session_create(&session, engine, cfg.ctx_size) != 0) {
         server_log(DS4_LOG_DEFAULT, "ds4-server: failed to create %s session",
@@ -11735,7 +11924,12 @@ int main(int argc, char **argv) {
     server s;
     memset(&s, 0, sizeof(s));
     s.engine = engine;
-    s.session = session;
+    s.nslots = cfg.sessions;
+    s.slots = xmalloc((size_t)s.nslots * sizeof(s.slots[0]));
+    memset(s.slots, 0, (size_t)s.nslots * sizeof(s.slots[0]));
+    s.slots[0].session = session;
+    s.cur = &s.slots[0];
+    s.ctx_size = cfg.ctx_size;
     s.default_tokens = cfg.default_tokens;
     s.disable_exact_dsml_tool_replay = cfg.disable_exact_dsml_tool_replay;
     s.tool_mem.max_entries = cfg.tool_memory_max_ids;
@@ -11829,12 +12023,16 @@ int main(int argc, char **argv) {
     while (s.clients > 0) pthread_cond_wait(&s.clients_cv, &s.mu);
     pthread_mutex_unlock(&s.mu);
 
-    const ds4_tokens *tokens = ds4_session_tokens(s.session);
-    if (s.kv.enabled && tokens && tokens->len >= s.kv.opt.min_tokens) {
-        server_log(DS4_LOG_KVCACHE,
-                   "ds4-server: persisting current KV cache before shutdown tokens=%d",
-                   tokens->len);
-        kv_cache_store_current(&s, "shutdown");
+    for (int i = 0; i < s.nslots; i++) {
+        if (!s.slots[i].session) continue;
+        server_bind_slot(&s, &s.slots[i]);
+        const ds4_tokens *tokens = ds4_session_tokens(s.cur->session);
+        if (s.kv.enabled && tokens && tokens->len >= s.kv.opt.min_tokens) {
+            server_log(DS4_LOG_KVCACHE,
+                       "ds4-server: persisting slot %d KV cache before shutdown tokens=%d",
+                       i, tokens->len);
+            kv_cache_store_current(&s, "shutdown");
+        }
     }
     server_close_resources(&s);
     return 0;
@@ -11850,6 +12048,14 @@ static void test_assert(bool cond, const char *file, int line, const char *expr)
 }
 
 #define TEST_ASSERT(expr) test_assert((expr), __FILE__, __LINE__, #expr)
+
+/* Wire a stack server up with a single stack-owned slot, mirroring what main()
+ * builds at --sessions 1.  Tests poke live state through the slot directly. */
+#define TEST_SERVER_SLOT(sname, slotname) \
+    session_slot slotname = {0}; \
+    (sname).slots = &(slotname); \
+    (sname).nslots = 1; \
+    (sname).cur = &(slotname)
 
 static void test_tool_schema_order_from_anthropic_schema(void) {
     tool_schema_orders orders = {0};
@@ -13915,6 +14121,7 @@ static void test_anthropic_live_tail_renders_tool_results_only(void) {
 static void test_anthropic_tool_result_id_validation(void) {
     server s = {0};
     pthread_mutex_init(&s.tool_mu, NULL);
+    TEST_SERVER_SLOT(s, slot0);
 
     chat_msgs msgs = {0};
     chat_msg user = {0};
@@ -13929,9 +14136,9 @@ static void test_anthropic_tool_result_id_validation(void) {
     TEST_ASSERT(strstr(err, "Anthropic continuation state is not available") != NULL);
 
     pthread_mutex_lock(&s.tool_mu);
-    s.anthropic_live.valid = true;
-    s.anthropic_live.live_tokens = 10;
-    id_list_push_unique(&s.anthropic_live.call_ids, "toolu_missing");
+    slot0.anthropic_live.valid = true;
+    slot0.anthropic_live.live_tokens = 10;
+    id_list_push_unique(&slot0.anthropic_live.call_ids, "toolu_missing");
     pthread_mutex_unlock(&s.tool_mu);
     bool needs_live_tool_state = false;
     err[0] = '\0';
@@ -13941,7 +14148,7 @@ static void test_anthropic_tool_result_id_validation(void) {
     TEST_ASSERT(needs_live_tool_state);
 
     chat_msgs_free(&msgs);
-    live_tool_state_free(&s.anthropic_live);
+    live_tool_state_free(&slot0.anthropic_live);
     pthread_mutex_destroy(&s.tool_mu);
 }
 
@@ -13979,6 +14186,7 @@ static void test_anthropic_full_replay_allows_unknown_live_id(void) {
 static void test_anthropic_tool_use_parses_before_role(void) {
     server s = {0};
     pthread_mutex_init(&s.tool_mu, NULL);
+    TEST_SERVER_SLOT(s, slot0);
 
     /* GitHub #127 regression: Crush can replay full Anthropic history with
      * message objects serialized as {"content": ..., "role": ...}.  The parser
@@ -13986,9 +14194,9 @@ static void test_anthropic_tool_use_parses_before_role(void) {
      * tool_result blocks are mistaken for live-only continuations and rejected
      * once the live frontier has moved on to newer tool calls. */
     pthread_mutex_lock(&s.tool_mu);
-    s.anthropic_live.valid = true;
-    s.anthropic_live.live_tokens = 100;
-    id_list_push_unique(&s.anthropic_live.call_ids, "toolu_current");
+    slot0.anthropic_live.valid = true;
+    slot0.anthropic_live.live_tokens = 100;
+    id_list_push_unique(&slot0.anthropic_live.call_ids, "toolu_current");
     pthread_mutex_unlock(&s.tool_mu);
 
     const char *json =
@@ -14018,7 +14226,7 @@ static void test_anthropic_tool_use_parses_before_role(void) {
     TEST_ASSERT(!needs_live_tool_state);
 
     chat_msgs_free(&msgs);
-    live_tool_state_free(&s.anthropic_live);
+    live_tool_state_free(&slot0.anthropic_live);
     pthread_mutex_destroy(&s.tool_mu);
 }
 
@@ -14091,6 +14299,7 @@ static void test_responses_live_tail_renders_tool_outputs_only(void) {
 static void test_responses_tool_output_id_validation(void) {
     server s = {0};
     pthread_mutex_init(&s.tool_mu, NULL);
+    TEST_SERVER_SLOT(s, slot0);
 
     chat_msgs msgs = {0};
     chat_msg tool = {0};
@@ -14105,9 +14314,9 @@ static void test_responses_tool_output_id_validation(void) {
     TEST_ASSERT(strstr(err, "Responses continuation state is not available") != NULL);
 
     pthread_mutex_lock(&s.tool_mu);
-    s.responses_live.valid = true;
-    s.responses_live.live_tokens = 10;
-    id_list_push_unique(&s.responses_live.call_ids, "call_missing");
+    slot0.responses_live.valid = true;
+    slot0.responses_live.live_tokens = 10;
+    id_list_push_unique(&slot0.responses_live.call_ids, "call_missing");
     pthread_mutex_unlock(&s.tool_mu);
     err[0] = '\0';
     bool needs_live_tool_state = false;
@@ -14117,13 +14326,14 @@ static void test_responses_tool_output_id_validation(void) {
     TEST_ASSERT(needs_live_tool_state);
 
     chat_msgs_free(&msgs);
-    live_tool_state_free(&s.responses_live);
+    live_tool_state_free(&slot0.responses_live);
     pthread_mutex_destroy(&s.tool_mu);
 }
 
 static void test_responses_stateless_tool_replay_requires_reasoning(void) {
     server s = {0};
     pthread_mutex_init(&s.tool_mu, NULL);
+    TEST_SERVER_SLOT(s, slot0);
 
     chat_msgs msgs = {0};
     chat_msg assistant = {0};
@@ -14152,9 +14362,9 @@ static void test_responses_stateless_tool_replay_requires_reasoning(void) {
     TEST_ASSERT(needs_live_reasoning);
 
     pthread_mutex_lock(&s.tool_mu);
-    s.responses_live.valid = true;
-    s.responses_live.live_tokens = 123;
-    id_list_push_unique(&s.responses_live.call_ids, "call_replay");
+    slot0.responses_live.valid = true;
+    slot0.responses_live.live_tokens = 123;
+    id_list_push_unique(&slot0.responses_live.call_ids, "call_replay");
     pthread_mutex_unlock(&s.tool_mu);
     err[0] = '\0';
     needs_live_reasoning = false;
@@ -14191,7 +14401,7 @@ static void test_responses_stateless_tool_replay_requires_reasoning(void) {
     TEST_ASSERT(!needs_live_reasoning);
 
     chat_msgs_free(&msgs);
-    live_tool_state_free(&s.responses_live);
+    live_tool_state_free(&slot0.responses_live);
     pthread_mutex_destroy(&s.tool_mu);
 }
 
