@@ -421,19 +421,20 @@ static const char *be_strcasestr(const char *hay, const char *needle) {
     return NULL;
 }
 
-/* Last "ANSWER" marker wins; the letter is the first A..J after it.  The
- * prompt demands "ANSWER: <letter>", so this stays deliberately simple --
- * ds4-eval's full extractor is for free-form thinking output this smoke
- * test does not produce. */
+/* Last "ANSWER" mention wins; the letter is the first standalone A..J on the
+ * rest of that line, so "ANSWER: C", "answer is (C)" and "The answer: **C**"
+ * all grade C.  Deliberately simpler than ds4-eval's full extractor, which
+ * exists for free-form thinking output this smoke test does not produce. */
 static char be_extract_letter(const char *text, uint32_t n_choices) {
     const char *last = NULL;
     for (const char *p = text; (p = be_strcasestr(p, "ANSWER")) != NULL; p++) last = p;
     if (!last) return 0;
-    for (const char *p = last + 6; *p; p++) {
+    for (const char *p = last + 6; *p && *p != '\n'; p++) {
         const char c = *p;
-        if (c >= 'A' && c < (char)('A' + n_choices)) return c;
-        if (c == '\n') break;
-        if (!isspace((unsigned char)c) && c != ':' && c != '*' && c != '<') break;
+        if (c < 'A' || c >= (char)('A' + n_choices)) continue;
+        const bool bound_left = !isalnum((unsigned char)p[-1]);
+        const bool bound_right = !isalpha((unsigned char)p[1]);
+        if (bound_left && bound_right) return c;
     }
     return 0;
 }
