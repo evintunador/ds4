@@ -439,8 +439,12 @@ static DS4_MAYBE_UNUSED ds4_batch_impls ds4_batch_impls_naive(void) {
  * override their entry in ds4_batch_impls_best() as they land and pass the
  * parity harness. */
 
+#include "ds4_batch_dense_proj.inc"
+
 static DS4_MAYBE_UNUSED ds4_batch_impls ds4_batch_impls_best(void) {
     ds4_batch_impls impls = ds4_batch_impls_naive();
+    impls.fn[DS4_BSTAGE_Q_PROJ]  = ds4_bstage_batch_q_proj;
+    impls.fn[DS4_BSTAGE_KV_PROJ] = ds4_bstage_batch_kv_proj;
     return impls;
 }
 
