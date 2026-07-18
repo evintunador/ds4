@@ -22797,6 +22797,8 @@ static void print_top_logits(
     }
 }
 
+#include "ds4_batch_decode.inc"
+
 /* CPU generation entry point.  It runs layer-major prefill once, then decodes
  * one token at a time using the persistent KV cache and scratch arena. */
 static int generate_raw_swa_cpu(
