@@ -206,11 +206,17 @@ ds4_eval_cpu.o: ds4_eval.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h
 ds4_agent_cpu.o: ds4_agent.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_kvstore.h ds4_web.h linenoise.h
 	$(CC) $(CFLAGS) -DDS4_NO_GPU -c -o $@ ds4_agent.c
 
-ds4_batch_parity.o: tests/ds4_batch_parity.c ds4.c ds4.h ds4_ssd.h ds4_distributed.h ds4_gpu.h $(BATCH_INCS)
+ds4_batch_parity.o: tests/ds4_batch_parity.c tests/ds4_batch_testlib.inc ds4.c ds4.h ds4_ssd.h ds4_distributed.h ds4_gpu.h $(BATCH_INCS)
 	$(CC) $(CFLAGS) -DDS4_NO_GPU -Wno-unused-function -I. -c -o $@ tests/ds4_batch_parity.c
 
 ds4_batch_parity: ds4_batch_parity.o ds4_distributed.o ds4_ssd.o
 	$(CC) $(CFLAGS) -o $@ ds4_batch_parity.o ds4_distributed.o ds4_ssd.o $(LDLIBS)
+
+ds4_batch_eval.o: tests/ds4_batch_eval.c tests/ds4_batch_testlib.inc ds4.c ds4.h ds4_ssd.h ds4_distributed.h ds4_gpu.h $(BATCH_INCS)
+	$(CC) $(CFLAGS) -DDS4_NO_GPU -Wno-unused-function -I. -c -o $@ tests/ds4_batch_eval.c
+
+ds4_batch_eval: ds4_batch_eval.o ds4_distributed.o ds4_ssd.o
+	$(CC) $(CFLAGS) -o $@ ds4_batch_eval.o ds4_distributed.o ds4_ssd.o $(LDLIBS)
 
 # Bitwise parity gate for the lane-batched CPU decode kernels.  Needs the
 # real GGUF ($$DS4_TEST_MODEL or ./ds4flash.gguf) and extracted fixtures

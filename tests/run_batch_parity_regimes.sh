@@ -19,8 +19,11 @@
 #
 # Fixtures are the machine owner's own transcripts (gitignored); extract with:
 #   tests/batch-fixtures/extract_fixtures.py                # short
-#   ... --lanes 8 --max-chars 15000  --min-chars 10500 --seed 43 --out tests/batch-fixtures/lanes-4k
-#   ... --lanes 4 --max-chars 130000 --min-chars 100000 --seed 44 --out tests/batch-fixtures/lanes-32k
+#   ... --lanes 8 --max-chars 15000  --min-chars 10500  --seed 43 --out tests/batch-fixtures/lanes-4k
+#   ... --lanes 4 --max-chars 135000 --min-chars 110000 --seed 44 --include-tools \
+#       --out tests/batch-fixtures/lanes-32k
+# (--include-tools: text-only transcripts top out ~50k chars; real 32k-token
+#  conversations are agentic tool loops, which is also what production sees.)
 
 set -e
 cd "$(dirname "$0")/.."

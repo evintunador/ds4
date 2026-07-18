@@ -43,6 +43,7 @@
  */
 
 #include "../ds4.c"
+#include "ds4_batch_testlib.inc"
 
 #include <inttypes.h>
 
@@ -125,51 +126,9 @@ static int64_t bp_f32_diff_at(const float *a, const float *b, uint64_t n) {
     return -1;
 }
 
-/* ------------------------------------------------------ cache cloning */
-
-static void bp_layer_cache_state_sizes(const ds4_layer_cache *lc,
-                                       uint64_t *attn_state_n,
-                                       uint64_t *index_state_n) {
-    const uint32_t ratio = lc->compress_ratio;
-    *attn_state_n = 0;
-    *index_state_n = 0;
-    if (ratio == 0) return;
-    const uint32_t coff = ratio == 4 ? 2u : 1u;
-    *attn_state_n = (uint64_t)(coff * DS4_N_HEAD_DIM) * (coff * ratio);
-    if (ratio == 4) {
-        *index_state_n = (uint64_t)(coff * DS4_N_INDEXER_HEAD_DIM) * (coff * ratio);
-    }
-}
-
-static void bp_kv_cache_clone(ds4_kv_cache *dst, const ds4_kv_cache *src, uint32_t ctx_size) {
-    kv_cache_init(dst, ctx_size, 0);
-    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
-        ds4_layer_cache *d = &dst->layer[il];
-        const ds4_layer_cache *s = &src->layer[il];
-        if (d->cap_raw != s->cap_raw || d->compress_ratio != s->compress_ratio ||
-            d->comp_cap != s->comp_cap) {
-            bp_die("cache clone shape mismatch at layer %u", il);
-        }
-        d->n_raw = s->n_raw;
-        memcpy(d->raw_kv, s->raw_kv, (size_t)s->cap_raw * DS4_N_HEAD_DIM * sizeof(float));
-        if (s->compress_ratio != 0) {
-            uint64_t attn_state_n, index_state_n;
-            bp_layer_cache_state_sizes(s, &attn_state_n, &index_state_n);
-            d->n_comp = s->n_comp;
-            memcpy(d->attn_comp_kv, s->attn_comp_kv,
-                   (size_t)s->comp_cap * DS4_N_HEAD_DIM * sizeof(float));
-            memcpy(d->attn_state_kv, s->attn_state_kv, attn_state_n * sizeof(float));
-            memcpy(d->attn_state_score, s->attn_state_score, attn_state_n * sizeof(float));
-            if (s->compress_ratio == 4) {
-                d->n_index_comp = s->n_index_comp;
-                memcpy(d->index_comp_kv, s->index_comp_kv,
-                       (size_t)s->comp_cap * DS4_N_INDEXER_HEAD_DIM * sizeof(float));
-                memcpy(d->index_state_kv, s->index_state_kv, index_state_n * sizeof(float));
-                memcpy(d->index_state_score, s->index_state_score, index_state_n * sizeof(float));
-            }
-        }
-    }
-}
+/* ---------------------------------------------------------- cache cloning
+ * (bt_kv_cache_clone / bt_layer_cache_state_sizes live in
+ * ds4_batch_testlib.inc, shared with ds4_batch_eval.) */
 
 /* ------------------------------------------------------------- lanes */
 
@@ -186,7 +145,7 @@ static void bp_live_lane_init(bp_live_lane *ll, uint32_t snap_idx) {
     const uint64_t hc_dim = (uint64_t)DS4_N_HC * DS4_N_EMBD;
     memset(ll, 0, sizeof(*ll));
     ll->snap_idx = snap_idx;
-    bp_kv_cache_clone(&ll->cache, &snap->cache, (uint32_t)bp_arg.ctx);
+    bt_kv_cache_clone(&ll->cache, &snap->cache, (uint32_t)bp_arg.ctx);
     cpu_decode_scratch_init(&ll->scratch, (uint32_t)bp_arg.ctx);
     ll->cur = xmalloc((size_t)hc_dim * sizeof(float));
     ll->next = xmalloc((size_t)hc_dim * sizeof(float));
@@ -210,29 +169,12 @@ static void bp_live_lane_free(bp_live_lane *ll) {
 
 /* --------------------------------------------------------- fixtures */
 
-static char *bp_read_file(const char *path, size_t *out_len) {
-    FILE *fp = fopen(path, "rb");
-    if (!fp) return NULL;
-    fseek(fp, 0, SEEK_END);
-    long len = ftell(fp);
-    fseek(fp, 0, SEEK_SET);
-    if (len < 0) { fclose(fp); return NULL; }
-    char *buf = xmalloc((size_t)len + 1);
-    if (len > 0 && fread(buf, 1, (size_t)len, fp) != (size_t)len) {
-        fclose(fp); free(buf); return NULL;
-    }
-    fclose(fp);
-    buf[len] = 0;
-    if (out_len) *out_len = (size_t)len;
-    return buf;
-}
-
 /* Tokenize one rendered-chat fixture, truncating to max_prompt tokens by
  * keeping the first token (chat begin) plus the newest tail so the prompt
  * still ends at a generation point. */
 static void bp_load_fixture(const char *path, ds4_tokens *out, char *name, size_t name_cap) {
     size_t text_len = 0;
-    char *text = bp_read_file(path, &text_len);
+    char *text = bt_read_file(path, &text_len);
     if (!text) bp_die("cannot read fixture %s", path);
     if (text_len == 0) bp_die("fixture %s is empty", path);
 
@@ -262,7 +204,7 @@ static uint32_t bp_load_manifest(void) {
     char path[1024];
     snprintf(path, sizeof(path), "%s/manifest.txt", bp_arg.fixtures_dir);
     size_t len = 0;
-    char *text = bp_read_file(path, &len);
+    char *text = bt_read_file(path, &len);
     if (!text) bp_die("cannot read %s (run tests/batch-fixtures/extract_fixtures.py first)", path);
 
     uint32_t n = 0;
@@ -323,7 +265,7 @@ static void bp_state_save(const char *path) {
         for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
             const ds4_layer_cache *lc = &snap->cache.layer[il];
             uint64_t attn_state_n, index_state_n;
-            bp_layer_cache_state_sizes(lc, &attn_state_n, &index_state_n);
+            bt_layer_cache_state_sizes(lc, &attn_state_n, &index_state_n);
             bp_write_u32(fp, lc->n_raw);
             bp_write_f32s(fp, lc->raw_kv, (uint64_t)lc->cap_raw * DS4_N_HEAD_DIM);
             if (lc->compress_ratio != 0) {
@@ -376,7 +318,7 @@ static bool bp_state_load(const char *path) {
         for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
             ds4_layer_cache *lc = &snap->cache.layer[il];
             uint64_t attn_state_n, index_state_n;
-            bp_layer_cache_state_sizes(lc, &attn_state_n, &index_state_n);
+            bt_layer_cache_state_sizes(lc, &attn_state_n, &index_state_n);
             lc->n_raw = bp_read_u32(fp);
             bp_read_f32s(fp, lc->raw_kv, (uint64_t)lc->cap_raw * DS4_N_HEAD_DIM);
             if (lc->compress_ratio != 0) {
@@ -408,7 +350,7 @@ static void bp_run_solo_reference(void) {
         bp_ref.tokens[l] = xmalloc((size_t)steps * sizeof(int));
 
         ds4_kv_cache cache;
-        bp_kv_cache_clone(&cache, &snap->cache, (uint32_t)bp_arg.ctx);
+        bt_kv_cache_clone(&cache, &snap->cache, (uint32_t)bp_arg.ctx);
         ds4_cpu_decode_scratch scratch;
         cpu_decode_scratch_init(&scratch, (uint32_t)bp_arg.ctx);
         float *logits = xmalloc((size_t)DS4_N_VOCAB * sizeof(float));
@@ -440,7 +382,7 @@ static bool bp_selfcheck_determinism(void) {
     /* Repeat lane 0's solo decode and require bitwise-identical logits. */
     bp_snapshot *snap = &bp_snap[0];
     ds4_kv_cache cache;
-    bp_kv_cache_clone(&cache, &snap->cache, (uint32_t)bp_arg.ctx);
+    bt_kv_cache_clone(&cache, &snap->cache, (uint32_t)bp_arg.ctx);
     ds4_cpu_decode_scratch scratch;
     cpu_decode_scratch_init(&scratch, (uint32_t)bp_arg.ctx);
     float *logits = xmalloc((size_t)DS4_N_VOCAB * sizeof(float));
@@ -553,7 +495,7 @@ static void bp_compare_stage(bp_lockstep *ls, ds4_bstage stage, uint32_t il,
         case DS4_BSTAGE_COMPRESSORS:
             if (tc->compress_ratio != 0) {
                 uint64_t attn_state_n, index_state_n;
-                bp_layer_cache_state_sizes(tc, &attn_state_n, &index_state_n);
+                bt_layer_cache_state_sizes(tc, &attn_state_n, &index_state_n);
                 bp_cmp_u32(ls, stage, il, b, "n_comp", tc->n_comp, rc->n_comp);
                 if (!ls->failed && tc->n_comp) {
                     const uint64_t rows = bp_arg.deep ? tc->n_comp : 1;

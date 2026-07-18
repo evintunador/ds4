@@ -28,19 +28,35 @@ ASSISTANT = "<｜Assistant｜>"
 EOS = "<｜end▁of▁sentence｜>"
 
 
-def text_of(content) -> str:
+def text_of(content, include_tools: bool = False) -> str:
     if isinstance(content, str):
         return content
     parts = []
     if isinstance(content, list):
         for block in content:
-            if isinstance(block, dict) and block.get("type") == "text":
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype == "text":
                 parts.append(block.get("text", ""))
+            elif include_tools and btype == "tool_use":
+                parts.append("[tool_use %s] %s" % (
+                    block.get("name", "?"),
+                    json.dumps(block.get("input", {}), ensure_ascii=False)))
+            elif include_tools and btype == "tool_result":
+                inner = block.get("content")
+                if isinstance(inner, str):
+                    parts.append("[tool_result] " + inner)
+                else:
+                    parts.append("[tool_result] " + text_of(inner))
     return "\n".join(p for p in parts if p.strip())
 
 
-def load_turns(path: str):
-    """Yield ('user'|'assistant', text) turns with tool traffic dropped."""
+def load_turns(path: str, include_tools: bool = False):
+    """Yield ('user'|'assistant', text) turns; tool traffic dropped unless
+    include_tools (long-context regimes: real 32k+ conversations are agentic
+    tool loops, and the production server sees that traffic rendered inline,
+    so tool-inclusive lanes are the representative long fixtures)."""
     turns = []
     with open(path, encoding="utf-8") as fp:
         for line in fp:
@@ -56,7 +72,7 @@ def load_turns(path: str):
             role = msg.get("role")
             if role not in ("user", "assistant"):
                 continue
-            text = text_of(msg.get("content")).strip()
+            text = text_of(msg.get("content"), include_tools).strip()
             if not text:
                 continue
             # Collapse consecutive same-role entries (tool loops emit many).
@@ -104,11 +120,14 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out", default=os.path.join(os.path.dirname(__file__), "lanes"))
     ap.add_argument("--projects", default=os.path.expanduser("~/.claude/projects"))
+    ap.add_argument("--include-tools", action="store_true",
+                    help="render tool_use/tool_result blocks inline (needed to "
+                         "reach 32k+ token lanes; production traffic is tool-heavy)")
     args = ap.parse_args()
 
     candidates = []
     for path in sorted(glob.glob(os.path.join(args.projects, "*", "*.jsonl"))):
-        turns = load_turns(path)
+        turns = load_turns(path, args.include_tools)
         if len(turns) < 2:
             continue
         total = sum(len(t) for _, t in turns)

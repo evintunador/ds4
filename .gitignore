@@ -18,3 +18,4 @@ __pycache__/
 .DS_Store
 tests/batch-fixtures/lanes*/
 ds4_batch_parity
+ds4_batch_eval

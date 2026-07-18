@@ -77,6 +77,13 @@ runs.
 - Fixtures come from the machine owner's own transcripts
   (`tests/batch-fixtures/extract_fixtures.py`) and are gitignored; re-extract
   on a new machine before running.
+- Downstream smoke test (needs only the GGUF, no fixtures):
+  `make ds4_batch_eval && ./ds4_batch_eval`
+  runs a fixed 10-question GPQA/SuperGPQA subset through the production
+  path, the batch driver at B=1, and grouped lanes with EOS retirement, and
+  asserts EXACT generated-token-stream equality across all three.  The
+  graded score is informational; a score difference is by definition a
+  stream divergence, i.e. a parity bug.
 
 ## 3. Metal Flash Path
 
