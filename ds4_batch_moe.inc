@@ -406,10 +406,8 @@ static void ds4_bstage_batch_moe_routed(
             {
 #if defined(__clang__)
 #pragma clang fp reassociate(off)
-#else
-    /* Only clang is known to pin this reduction against -ffast-math
-     * reassociation.  Other compilers must re-verify bitwise parity with
-     * tests/ds4_batch_parity.c before batched decode is enabled there. */
+#elif !defined(DS4_BATCH_MOE_UNPINNED_FP)
+#error "Only clang is known to pin this reduction against -ffast-math reassociation. Re-verify bitwise parity with tests/ds4_batch_parity.c on this compiler, then build with -DDS4_BATCH_MOE_UNPINNED_FP."
 #endif
                 for (uint32_t slot = 0; slot < n_expert_used; slot++) {
                     acc += cell[slot];
