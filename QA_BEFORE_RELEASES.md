@@ -54,6 +54,30 @@ in this system.
   `./ds4_test --server`.
 - Run `./ds4-eval --self-test-extractors`.
 
+## 2b. Batched CPU Decode Parity (fork-only)
+
+The lane-batched CPU decode kernels (`ds4_batch_decode.inc` and friends)
+carry a BITWISE parity contract against the B=1 path.  That claim is
+per-binary: any compiler upgrade, CFLAGS change, or edit to CPU decode
+kernels, quantization helpers, or the batch driver invalidates previous
+runs.
+
+- Quick gate (also run it after any toolchain change):
+  `make batch-parity-check`
+  This runs the harness twice -- default threads and `--threads 1` -- because
+  the bitwise claim must be thread-count invariant.
+- Full sweep before promoting batched decode anywhere user-facing:
+  `tests/run_batch_parity_regimes.sh`
+  This covers every batch size 1..8 (duplicate-fixture lanes and NULL-logits
+  lanes included) at BOTH the short and ~4k-token context regimes, each at
+  two thread counts.  The mid regime is load-bearing: the indexer top-k
+  scoring path is dead code below ~2048 tokens of context, so short-fixture
+  parity alone can pass without ever executing it.  Set `DS4_PARITY_32K=1`
+  to add the (slow) 32k regime.
+- Fixtures come from the machine owner's own transcripts
+  (`tests/batch-fixtures/extract_fixtures.py`) and are gitignored; re-extract
+  on a new machine before running.
+
 ## 3. Metal Flash Path
 
 Use the normal Flash GGUF that 128 GB users run.

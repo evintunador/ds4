@@ -97,6 +97,10 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--lanes", type=int, default=12)
     ap.add_argument("--max-chars", type=int, default=6000)
+    ap.add_argument("--min-chars", type=int, default=0,
+                    help="skip lanes shorter than this after rendering "
+                         "(use for long-context regimes where short lanes "
+                         "would not exercise the target code paths)")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out", default=os.path.join(os.path.dirname(__file__), "lanes"))
     ap.add_argument("--projects", default=os.path.expanduser("~/.claude/projects"))
@@ -126,6 +130,8 @@ def main() -> None:
             break
         rendered = render(list(turns), args.max_chars)
         if not rendered:
+            continue
+        if len(rendered) < args.min_chars:
             continue
         key = hash(rendered)
         if key in seen:

@@ -2,8 +2,9 @@
  *
  * Proves, with EXACT bitwise comparison, that the lane-batched CPU decode
  * driver (ds4_batch_decode.inc) matches B independent solo decodes through
- * the production CPU reference path, for B=1..8 across lane shuffles, on
- * real conversation fixtures.
+ * the production CPU reference path, for EVERY batch size B=1..bmax (odd
+ * lane counts included -- continuous batching runs them constantly as lanes
+ * retire), across lane shuffles, on real conversation fixtures.
  *
  * Chain of evidence per run:
  *   1. determinism self-check: the same solo decode twice is bitwise stable.
@@ -16,6 +17,22 @@
  *      (step, layer, stage, lane, element).
  *   4. end-to-end: final per-step logits and greedy tokens of every batched
  *      lane match that lane's solo reference.
+ *   5. duplicate-content lanes: one run per batch size with every lane on
+ *      the SAME fixture -- identical tokens force maximal expert collision
+ *      in the grouped-by-expert MoE path (real conversations do collide by
+ *      chance; this makes the worst case deterministic instead of lucky).
+ *   6. logits-skip lanes: one run per batch size with a rotating subset of
+ *      lanes decoding with lane->logits == NULL (including all-NULL steps
+ *      at B=1), exercising the batched logits kernel's skip/remap path.
+ *   7. churn: one run per batch size (B >= 2) where lanes JOIN the batch at
+ *      staggered driver steps and RETIRE at staggered steps -- the
+ *      continuous-batching lane lifecycle -- with the compacted active set
+ *      held to the same stage lockstep + per-own-step solo-reference parity.
+ *
+ * Thread-count invariance: the batched kernels' bitwise claim must hold at
+ * any thread count (workers own disjoint output rows; no chunk-boundary
+ * reductions).  Verify it by running the harness twice: once default, once
+ * with --threads 1.  The QA checklist requires both.
  *
  * Fixtures are rendered-chat text files listed in a manifest (see
  * tests/batch-fixtures/); they are tokenized and prefilled here on the CPU
@@ -456,7 +473,9 @@ static bool bp_selfcheck_determinism(void) {
 /* -------------------------------------------- lockstep verification */
 
 typedef struct {
-    bp_live_lane *ref;      /* naive lanes advanced in lockstep */
+    bp_live_lane **ref;     /* naive lanes advanced in lockstep; a pointer
+                             * array so churn runs can remap which reference
+                             * lane sits behind each compacted batch slot */
     ds4_batch_driver ref_drv;
     bool failed;
     int step;
@@ -494,9 +513,9 @@ static void bp_compare_stage(bp_lockstep *ls, ds4_bstage stage, uint32_t il,
     const uint64_t q_dim = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM;
     for (uint32_t b = 0; b < n && !ls->failed; b++) {
         ds4_batch_lane *t = &lanes[b];
-        ds4_batch_lane *r = &ls->ref[b].lane;
+        ds4_batch_lane *r = &ls->ref[b]->lane;
         ds4_cpu_decode_scratch *ts = t->scratch, *rs = r->scratch;
-        ds4_layer_cache *tc = &t->cache->layer[il], *rc = &ls->ref[b].cache.layer[il];
+        ds4_layer_cache *tc = &t->cache->layer[il], *rc = &ls->ref[b]->cache.layer[il];
         switch (stage) {
         case DS4_BSTAGE_EMBED:
             bp_cmp_f32(ls, stage, il, b, "cur", t->cur, r->cur, hc_dim);
@@ -598,7 +617,13 @@ static void bp_compare_stage(bp_lockstep *ls, ds4_bstage stage, uint32_t il,
             bp_cmp_f32(ls, stage, il, b, "next", t->next, r->next, hc_dim);
             break;
         case DS4_BSTAGE_LOGITS:
-            bp_cmp_f32(ls, stage, il, b, "logits", t->logits, r->logits, DS4_N_VOCAB);
+            if ((t->logits == NULL) != (r->logits == NULL)) {
+                fprintf(stderr, "FAIL parity: step %d layer %u stage %s lane %u logits nullness\n",
+                        ls->step, il, ds4_bstage_names[stage], b);
+                ls->failed = true;
+            } else if (t->logits) {
+                bp_cmp_f32(ls, stage, il, b, "logits", t->logits, r->logits, DS4_N_VOCAB);
+            }
             break;
         default:
             break;
@@ -612,21 +637,21 @@ static void bp_lockstep_hook(void *ud, ds4_bstage stage, uint32_t il,
     if (ls->failed) return;
     /* Advance the naive reference lanes through the same stage... */
     ds4_batch_lane ref_lanes[BP_MAX_LANES];
-    for (uint32_t b = 0; b < n; b++) ref_lanes[b] = ls->ref[b].lane;
+    for (uint32_t b = 0; b < n; b++) ref_lanes[b] = ls->ref[b]->lane;
     const ds4_layer_weights *layer =
         (stage == DS4_BSTAGE_EMBED || stage == DS4_BSTAGE_LOGITS)
             ? NULL : &bp_engine->weights.layer[il];
     ls->ref_drv.impls.fn[stage](&ls->ref_drv, &bp_engine->model, &bp_engine->weights,
                                 layer, il, ref_lanes, n);
-    for (uint32_t b = 0; b < n; b++) ls->ref[b].lane = ref_lanes[b];
+    for (uint32_t b = 0; b < n; b++) ls->ref[b]->lane = ref_lanes[b];
     /* ...then require the active impls to have produced identical bits. */
     bp_compare_stage(ls, stage, il, lanes, n);
     /* Mirror the driver's post-FFN cur/next swap on the reference lanes. */
     if (stage == DS4_BSTAGE_FFN_POST) {
         for (uint32_t b = 0; b < n; b++) {
-            float *tmp = ls->ref[b].lane.cur;
-            ls->ref[b].lane.cur = ls->ref[b].lane.next;
-            ls->ref[b].lane.next = tmp;
+            float *tmp = ls->ref[b]->lane.cur;
+            ls->ref[b]->lane.cur = ls->ref[b]->lane.next;
+            ls->ref[b]->lane.next = tmp;
         }
     }
 }
@@ -635,22 +660,30 @@ static void bp_lockstep_hook(void *ud, ds4_bstage stage, uint32_t il,
 
 /* Run `steps` batched decode steps over the lanes named by perm[0..B-1],
  * with stage lockstep against the naive impls, then verify end-to-end
- * logits/tokens against the solo references.  Returns true on parity. */
-static bool bp_run_batched(const uint32_t *perm, uint32_t B, bool lockstep) {
+ * logits/tokens against the solo references.  Returns true on parity.
+ *
+ * skip_logits: lane b decodes step s with lane->logits == NULL when
+ * (s + b) is odd -- a rotating subset, hitting the all-NULL case at B=1 --
+ * exercising the batched logits kernel's skip/remap path.  A skipped lane's
+ * next token comes from its solo reference (bitwise parity means greedy
+ * sampling would have produced exactly that token). */
+static bool bp_run_batched(const uint32_t *perm, uint32_t B, bool lockstep, bool skip_logits) {
     ds4_batch_impls active = bp_arg.use_naive ? ds4_batch_impls_naive() : ds4_batch_impls_best();
 
     bp_live_lane test[BP_MAX_LANES];
     bp_live_lane ref[BP_MAX_LANES];
+    bp_live_lane *refp[BP_MAX_LANES];
     ds4_batch_lane lanes[BP_MAX_LANES];
     for (uint32_t b = 0; b < B; b++) {
         bp_live_lane_init(&test[b], perm[b]);
         if (lockstep) bp_live_lane_init(&ref[b], perm[b]);
         lanes[b] = test[b].lane;
+        refp[b] = &ref[b];
     }
 
     bp_lockstep ls;
     memset(&ls, 0, sizeof(ls));
-    ls.ref = ref;
+    ls.ref = refp;
     ls.ref_drv.impls = ds4_batch_impls_naive();
     ls.n = B;
 
@@ -665,6 +698,13 @@ static bool bp_run_batched(const uint32_t *perm, uint32_t B, bool lockstep) {
     bool ok = true;
     for (int s = 0; s < bp_arg.steps && ok; s++) {
         ls.step = s;
+        if (skip_logits) {
+            for (uint32_t b = 0; b < B; b++) {
+                const bool skip = ((uint32_t)s + b) % 2 != 0;
+                lanes[b].logits = skip ? NULL : test[b].logits;
+                if (lockstep) ref[b].lane.logits = skip ? NULL : ref[b].logits;
+            }
+        }
         ds4_batch_decode_step(&drv, &bp_engine->model, &bp_engine->weights, lanes, B);
         if (ls.failed) { ok = false; break; }
         for (uint32_t b = 0; b < B; b++) {
@@ -674,15 +714,19 @@ static bool bp_run_batched(const uint32_t *perm, uint32_t B, bool lockstep) {
                         s, b, bp_snap[l].name, lanes[b].token, bp_ref.tokens[l][s]);
                 ok = false;
             }
-            const int64_t d = bp_f32_diff_at(lanes[b].logits,
-                                             bp_ref.logits[l] + (size_t)s * DS4_N_VOCAB,
-                                             DS4_N_VOCAB);
-            if (d >= 0) {
-                fprintf(stderr, "FAIL e2e: step %d lane %u (fixture %s) logits elem %" PRId64 "\n",
-                        s, b, bp_snap[l].name, d);
-                ok = false;
+            if (lanes[b].logits) {
+                const int64_t d = bp_f32_diff_at(lanes[b].logits,
+                                                 bp_ref.logits[l] + (size_t)s * DS4_N_VOCAB,
+                                                 DS4_N_VOCAB);
+                if (d >= 0) {
+                    fprintf(stderr, "FAIL e2e: step %d lane %u (fixture %s) logits elem %" PRId64 "\n",
+                            s, b, bp_snap[l].name, d);
+                    ok = false;
+                }
+                lanes[b].token = sample_argmax(lanes[b].logits, DS4_N_VOCAB);
+            } else if (s + 1 < bp_arg.steps) {
+                lanes[b].token = bp_ref.tokens[l][s + 1];
             }
-            lanes[b].token = sample_argmax(lanes[b].logits, DS4_N_VOCAB);
             lanes[b].pos++;
             if (lockstep) {
                 ref[b].lane.token = lanes[b].token;
@@ -700,6 +744,94 @@ static bool bp_run_batched(const uint32_t *perm, uint32_t B, bool lockstep) {
     return ok;
 }
 
+/* Mid-flight lane churn: lanes join the batch at staggered driver steps and
+ * retire at staggered steps -- THE continuous-batching lane lifecycle -- with
+ * the compacted active set held to full stage lockstep + e2e parity every
+ * step.  Lane b joins at driver step (b % 2); every lane runs bp_arg.steps
+ * own decode steps except lanes with b % 3 == 2, which retire one step early
+ * (when steps > 1), so for B >= 2 the active lane count and the slot ->
+ * lane mapping change across driver steps.  Each lane's own step os is
+ * compared against its solo reference at step os: a lane that joins late is
+ * just a solo decode that starts late, so parity must be unaffected. */
+static bool bp_run_churn(const uint32_t *perm, uint32_t B) {
+    ds4_batch_impls active = bp_arg.use_naive ? ds4_batch_impls_naive() : ds4_batch_impls_best();
+
+    bp_live_lane test[BP_MAX_LANES];
+    bp_live_lane ref[BP_MAX_LANES];
+    bp_live_lane *refp[BP_MAX_LANES];
+    uint32_t join[BP_MAX_LANES], own[BP_MAX_LANES];
+    uint32_t total_steps = 0;
+    for (uint32_t b = 0; b < B; b++) {
+        bp_live_lane_init(&test[b], perm[b]);
+        bp_live_lane_init(&ref[b], perm[b]);
+        join[b] = b % 2;
+        own[b] = (uint32_t)bp_arg.steps;
+        if (bp_arg.steps > 1 && b % 3 == 2) own[b]--;
+        if (join[b] + own[b] > total_steps) total_steps = join[b] + own[b];
+    }
+
+    bp_lockstep ls;
+    memset(&ls, 0, sizeof(ls));
+    ls.ref = refp;
+    ls.ref_drv.impls = ds4_batch_impls_naive();
+
+    ds4_batch_driver drv;
+    memset(&drv, 0, sizeof(drv));
+    drv.impls = active;
+    drv.hook = bp_lockstep_hook;
+    drv.hook_ud = &ls;
+
+    bool ok = true;
+    for (uint32_t s = 0; s < total_steps && ok; s++) {
+        ds4_batch_lane lanes[BP_MAX_LANES];
+        uint32_t idx[BP_MAX_LANES];
+        uint32_t n_active = 0;
+        for (uint32_t b = 0; b < B; b++) {
+            if (s < join[b] || s >= join[b] + own[b]) continue;
+            lanes[n_active] = test[b].lane;
+            refp[n_active] = &ref[b];
+            idx[n_active] = b;
+            n_active++;
+        }
+        if (n_active == 0) continue;
+        ls.step = (int)s;
+        ls.n = n_active;
+        ds4_batch_decode_step(&drv, &bp_engine->model, &bp_engine->weights, lanes, n_active);
+        if (ls.failed) { ok = false; break; }
+        for (uint32_t i = 0; i < n_active; i++) {
+            const uint32_t b = idx[i];
+            const uint32_t l = perm[b];
+            const uint32_t os = s - join[b];
+            test[b].lane = lanes[i]; /* keep the driver's cur/next swap */
+            if (lanes[i].token != bp_ref.tokens[l][os]) {
+                fprintf(stderr, "FAIL churn: step %u lane %u own-step %u (fixture %s) token %d want %d\n",
+                        s, b, os, bp_snap[l].name, lanes[i].token, bp_ref.tokens[l][os]);
+                ok = false;
+            }
+            const int64_t d = bp_f32_diff_at(lanes[i].logits,
+                                             bp_ref.logits[l] + (size_t)os * DS4_N_VOCAB,
+                                             DS4_N_VOCAB);
+            if (d >= 0) {
+                fprintf(stderr, "FAIL churn: step %u lane %u own-step %u (fixture %s) logits elem %" PRId64 "\n",
+                        s, b, os, bp_snap[l].name, d);
+                ok = false;
+            }
+            test[b].lane.token = sample_argmax(test[b].lane.logits, DS4_N_VOCAB);
+            test[b].lane.pos++;
+            ref[b].lane.token = test[b].lane.token;
+            ref[b].lane.pos = test[b].lane.pos;
+        }
+    }
+
+    ds4_batch_driver_free_scratch(&drv);
+    ds4_batch_driver_free_scratch(&ls.ref_drv);
+    for (uint32_t b = 0; b < B; b++) {
+        bp_live_lane_free(&test[b]);
+        bp_live_lane_free(&ref[b]);
+    }
+    return ok;
+}
+
 /* Driver equivalence: naive impls at B=1 must reproduce the production
  * forward_token path bitwise for every lane. */
 static bool bp_check_driver_equivalence(void) {
@@ -708,7 +840,7 @@ static bool bp_check_driver_equivalence(void) {
     bp_arg.use_naive = true;
     for (uint32_t l = 0; l < bp_n_lanes && ok; l++) {
         uint32_t perm[1] = { l };
-        ok = bp_run_batched(perm, 1, false);
+        ok = bp_run_batched(perm, 1, false, false);
     }
     bp_arg.use_naive = saved;
     fprintf(stderr, "%s driver equivalence (naive B=1 vs production path, %u lanes)\n",
@@ -776,11 +908,11 @@ static void bp_usage(void) {
         "usage: ds4_batch_parity [options]\n"
         "  --model PATH       gguf path (default: $DS4_TEST_MODEL or ds4flash.gguf)\n"
         "  --fixtures DIR     fixture dir with manifest.txt (default tests/batch-fixtures/lanes)\n"
-        "  --state FILE       prefilled lane state; loaded if present\n"
-        "  --save-state       prefill then write --state FILE and continue\n"
+        "  --state FILE       prefilled lane state; loaded if present, else written after prefill\n"
+        "  --save-state       force re-prefill and overwrite --state FILE\n"
         "  --lanes N          cap fixture lanes (default %d)\n"
         "  --steps N          decode steps per run (default 4)\n"
-        "  --bmax N           max batch size (default 8)\n"
+        "  --bmax N           max batch size; every B=1..N is tested (default 8)\n"
         "  --shuffles N       lane shuffles per batch size (default 2)\n"
         "  --ctx N            per-lane context (default 512)\n"
         "  --max-prompt N     truncate fixture prompts to N tokens (default 320)\n"
@@ -867,7 +999,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "prefilling %u lanes (ctx %d, <=%d prompt tokens each)...\n",
                 bp_n_lanes, bp_arg.ctx, bp_arg.max_prompt);
         for (uint32_t l = 0; l < bp_n_lanes; l++) bp_prefill_lane(&bp_snap[l]);
-        if (bp_arg.state_path && bp_arg.save_state) bp_state_save(bp_arg.state_path);
+        /* A given --state is written back whenever we had to prefill, so the
+         * first run seeds the cache and --save-state just forces a refresh. */
+        if (bp_arg.state_path) bp_state_save(bp_arg.state_path);
     }
     if ((uint32_t)bp_arg.bmax > bp_n_lanes) bp_arg.bmax = (int)bp_n_lanes;
 
@@ -878,15 +1012,47 @@ int main(int argc, char **argv) {
     if (!bp_check_driver_equivalence()) bp_failures++;
 
     uint64_t rng = bp_arg.seed ? bp_arg.seed : 1;
-    for (uint32_t B = 1; B <= (uint32_t)bp_arg.bmax; B = B < 2 ? 2 : B * 2) {
+    for (uint32_t B = 1; B <= (uint32_t)bp_arg.bmax; B++) {
         for (int sh = 0; sh < bp_arg.shuffles; sh++) {
             uint32_t perm[BP_MAX_LANES];
             bp_perm(perm, bp_n_lanes, &rng);
             const double t0 = now_sec();
-            const bool ok = bp_run_batched(perm, B, true);
+            const bool ok = bp_run_batched(perm, B, true, false);
             fprintf(stderr, "%s parity B=%u shuffle %d (lanes:", ok ? "PASS" : "FAIL", B, sh);
             for (uint32_t b = 0; b < B; b++) fprintf(stderr, " %u", perm[b]);
             fprintf(stderr, ")  %.1fs\n", now_sec() - t0);
+            if (!ok) bp_failures++;
+        }
+        {
+            /* Duplicate-content lanes: every lane on the same fixture ->
+             * identical tokens, maximal MoE expert collision. */
+            uint32_t dup[BP_MAX_LANES];
+            const uint32_t idx = (uint32_t)(bp_rng_next(&rng) % bp_n_lanes);
+            for (uint32_t b = 0; b < B; b++) dup[b] = idx;
+            const double t0 = now_sec();
+            const bool ok = bp_run_batched(dup, B, true, false);
+            fprintf(stderr, "%s parity B=%u dup (fixture %u x%u)  %.1fs\n",
+                    ok ? "PASS" : "FAIL", B, idx, B, now_sec() - t0);
+            if (!ok) bp_failures++;
+        }
+        {
+            /* Logits-skip lanes: rotating NULL-logits subset. */
+            uint32_t perm[BP_MAX_LANES];
+            bp_perm(perm, bp_n_lanes, &rng);
+            const double t0 = now_sec();
+            const bool ok = bp_run_batched(perm, B, true, true);
+            fprintf(stderr, "%s parity B=%u logits-skip  %.1fs\n",
+                    ok ? "PASS" : "FAIL", B, now_sec() - t0);
+            if (!ok) bp_failures++;
+        }
+        if (B >= 2) {
+            /* Mid-flight join/retire with a changing active lane set. */
+            uint32_t perm[BP_MAX_LANES];
+            bp_perm(perm, bp_n_lanes, &rng);
+            const double t0 = now_sec();
+            const bool ok = bp_run_churn(perm, B);
+            fprintf(stderr, "%s parity B=%u churn (join/retire)  %.1fs\n",
+                    ok ? "PASS" : "FAIL", B, now_sec() - t0);
             if (!ok) bp_failures++;
         }
     }

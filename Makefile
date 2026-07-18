@@ -13,6 +13,7 @@ OBJCFLAGS ?= -O3 -ffast-math $(DEBUG_FLAGS) $(NATIVE_CPU_FLAG) -Wall -Wextra -fo
 
 LDLIBS ?= -lm -pthread
 METAL_SRCS := $(wildcard metal/*.metal)
+BATCH_INCS := $(wildcard ds4_batch_*.inc)
 ROCM_SRCS := $(wildcard rocm/*.cuh)
 
 ifeq ($(UNAME_S),Darwin)
@@ -139,7 +140,7 @@ cuda-regression: tests/cuda_long_context_smoke
 	./tests/cuda_long_context_smoke
 endif
 
-ds4.o: ds4.c ds4.h ds4_ssd.h ds4_distributed.h ds4_gpu.h ds4_batch_decode.inc
+ds4.o: ds4.c ds4.h ds4_ssd.h ds4_distributed.h ds4_gpu.h $(BATCH_INCS)
 	$(CC) $(CFLAGS) -c -o $@ ds4.c
 
 ds4_ssd.o: ds4_ssd.c ds4_ssd.h
@@ -187,7 +188,7 @@ rax.o: rax.c rax.h rax_malloc.h
 linenoise.o: linenoise.c linenoise.h
 	$(CC) $(CFLAGS) -c -o $@ linenoise.c
 
-ds4_cpu.o: ds4.c ds4.h ds4_ssd.h ds4_distributed.h ds4_gpu.h ds4_batch_decode.inc
+ds4_cpu.o: ds4.c ds4.h ds4_ssd.h ds4_distributed.h ds4_gpu.h $(BATCH_INCS)
 	$(CC) $(CFLAGS) -DDS4_NO_GPU -c -o $@ ds4.c
 
 ds4_cli_cpu.o: ds4_cli.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h linenoise.h
@@ -205,11 +206,22 @@ ds4_eval_cpu.o: ds4_eval.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h
 ds4_agent_cpu.o: ds4_agent.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_kvstore.h ds4_web.h linenoise.h
 	$(CC) $(CFLAGS) -DDS4_NO_GPU -c -o $@ ds4_agent.c
 
-ds4_batch_parity.o: tests/ds4_batch_parity.c ds4.c ds4.h ds4_ssd.h ds4_distributed.h ds4_gpu.h ds4_batch_decode.inc
+ds4_batch_parity.o: tests/ds4_batch_parity.c ds4.c ds4.h ds4_ssd.h ds4_distributed.h ds4_gpu.h $(BATCH_INCS)
 	$(CC) $(CFLAGS) -DDS4_NO_GPU -Wno-unused-function -I. -c -o $@ tests/ds4_batch_parity.c
 
 ds4_batch_parity: ds4_batch_parity.o ds4_distributed.o ds4_ssd.o
 	$(CC) $(CFLAGS) -o $@ ds4_batch_parity.o ds4_distributed.o ds4_ssd.o $(LDLIBS)
+
+# Bitwise parity gate for the lane-batched CPU decode kernels.  Needs the
+# real GGUF ($$DS4_TEST_MODEL or ./ds4flash.gguf) and extracted fixtures
+# (tests/batch-fixtures/extract_fixtures.py).  Run before any release that
+# touches CPU decode kernels, quantization, or the batch driver; the parity
+# claim is per-binary, so a compiler/flag change invalidates old runs.
+# Runs twice (default threads, then --threads 1): the bitwise claim must be
+# thread-count invariant.
+batch-parity-check: ds4_batch_parity
+	./ds4_batch_parity --quick --state tests/batch-fixtures/lanes/bp_quick.state
+	./ds4_batch_parity --quick --threads 1 --state tests/batch-fixtures/lanes/bp_quick.state
 
 ds4_metal.o: ds4_metal.m ds4_gpu.h $(METAL_SRCS)
 	$(CC) $(OBJCFLAGS) -c -o $@ ds4_metal.m
