@@ -441,12 +441,14 @@ static DS4_MAYBE_UNUSED ds4_batch_impls ds4_batch_impls_naive(void) {
 
 #include "ds4_batch_dense_proj.inc"
 #include "ds4_batch_attn_ffn.inc"
+#include "ds4_batch_moe.inc"
 
 static DS4_MAYBE_UNUSED ds4_batch_impls ds4_batch_impls_best(void) {
     ds4_batch_impls impls = ds4_batch_impls_naive();
     impls.fn[DS4_BSTAGE_Q_PROJ]    = ds4_bstage_batch_q_proj;
     impls.fn[DS4_BSTAGE_KV_PROJ]   = ds4_bstage_batch_kv_proj;
     impls.fn[DS4_BSTAGE_ATTN_OUT]  = ds4_bstage_batch_attn_out;
+    impls.fn[DS4_BSTAGE_MOE_ROUTED] = ds4_bstage_batch_moe_routed;
     impls.fn[DS4_BSTAGE_FFN_SHARED] = ds4_bstage_batch_ffn_shared;
     return impls;
 }
