@@ -8759,41 +8759,30 @@ static bool compressor_decode_one(
     return true;
 }
 
-static bool compressor_decode_one_decode_scratch(
-        float                  * out_comp,
-        const ds4_model        * model,
-        const ds4_tensor       * wkv,
-        const ds4_tensor       * wgate,
-        const ds4_tensor       * ape,
-        const ds4_tensor       * norm,
-        const float            * x,
-        float                  * state_kv,
-        float                  * state_score,
-        uint32_t                 head_dim,
-        uint32_t                 compress_ratio,
-        uint32_t                 il,
-        uint32_t                 pos,
-        ds4_cpu_decode_scratch * scratch) {
+/* Everything after the compressor's kv/gate matvecs: APE bias, state row
+ * write, and -- on compress boundaries -- pool/norm/rope/quant of the emitted
+ * row plus the ratio-4 state shuffle.  Split out so the lane-batched decode
+ * driver (ds4_batch_decode.inc) can batch the matvecs across lanes and still
+ * run the exact same per-lane tail. */
+static bool compressor_decode_tail(
+        float             * out_comp,
+        const ds4_model   * model,
+        const ds4_tensor  * ape,
+        const ds4_tensor  * norm,
+        float             * state_kv,
+        float             * state_score,
+        uint32_t            head_dim,
+        uint32_t            compress_ratio,
+        uint32_t            il,
+        uint32_t            pos,
+        float             * kv_cur,
+        float             * sc_cur,
+        float             * pooled) {
     const uint32_t coff = compress_ratio == 4 ? 2u : 1u;
     const uint32_t width = coff * head_dim;
     const uint32_t pos_mod = pos % compress_ratio;
     const uint32_t row = compress_ratio == 4 ? compress_ratio + pos_mod : pos_mod;
     const bool should_compress = ((pos + 1) % compress_ratio) == 0;
-
-    if (width > 2u * DS4_N_HEAD_DIM) ds4_die("compressor scratch width is outside the fixed model layout");
-    float *kv_cur = scratch->comp_kv_cur;
-    float *sc_cur = scratch->comp_sc_cur;
-
-    if (wkv->type == 8 &&
-        wgate->type == 8 &&
-        wkv->ndim == 2 &&
-        wgate->ndim == 2 &&
-        wkv->dim[0] == wgate->dim[0]) {
-        matvec_q8_0_pair_decode_scratch(kv_cur, sc_cur, model, wkv, wgate, x, scratch);
-    } else {
-        matvec_any_decode_scratch(kv_cur, model, wkv, x, scratch);
-        matvec_any_decode_scratch(sc_cur, model, wgate, x, scratch);
-    }
 
     for (uint32_t j = 0; j < width; j++) {
         sc_cur[j] += tensor_2d_value(model, ape, j, pos_mod);
@@ -8806,7 +8795,6 @@ static bool compressor_decode_one_decode_scratch(
         return false;
     }
 
-    float *pooled = scratch->comp_pooled;
     compressor_pool_decode_state(pooled, state_kv, state_score, head_dim, compress_ratio);
 
     double ss = 0.0;
@@ -8844,6 +8832,45 @@ static bool compressor_decode_one_decode_scratch(
     }
 
     return true;
+}
+
+static bool compressor_decode_one_decode_scratch(
+        float                  * out_comp,
+        const ds4_model        * model,
+        const ds4_tensor       * wkv,
+        const ds4_tensor       * wgate,
+        const ds4_tensor       * ape,
+        const ds4_tensor       * norm,
+        const float            * x,
+        float                  * state_kv,
+        float                  * state_score,
+        uint32_t                 head_dim,
+        uint32_t                 compress_ratio,
+        uint32_t                 il,
+        uint32_t                 pos,
+        ds4_cpu_decode_scratch * scratch) {
+    const uint32_t coff = compress_ratio == 4 ? 2u : 1u;
+    const uint32_t width = coff * head_dim;
+
+    if (width > 2u * DS4_N_HEAD_DIM) ds4_die("compressor scratch width is outside the fixed model layout");
+    float *kv_cur = scratch->comp_kv_cur;
+    float *sc_cur = scratch->comp_sc_cur;
+
+    if (wkv->type == 8 &&
+        wgate->type == 8 &&
+        wkv->ndim == 2 &&
+        wgate->ndim == 2 &&
+        wkv->dim[0] == wgate->dim[0]) {
+        matvec_q8_0_pair_decode_scratch(kv_cur, sc_cur, model, wkv, wgate, x, scratch);
+    } else {
+        matvec_any_decode_scratch(kv_cur, model, wkv, x, scratch);
+        matvec_any_decode_scratch(sc_cur, model, wgate, x, scratch);
+    }
+
+    return compressor_decode_tail(out_comp, model, ape, norm,
+                                  state_kv, state_score,
+                                  head_dim, compress_ratio, il, pos,
+                                  kv_cur, sc_cur, scratch->comp_pooled);
 }
 
 /* Attention over raw SWA rows plus optional compressed rows.  Ratio-4 layers
@@ -9154,6 +9181,49 @@ static bool *indexer_allowed_decode_one(
 }
 
 /* Scratch-backed indexer selection for decode. */
+/* Scoring + top-k tail of the indexer allowed-mask computation: scales the
+ * head weights, scores each compressed row against the (roped, quantized)
+ * indexer query, and marks the top-k rows allowed.  Split out so the
+ * lane-batched decode driver (ds4_batch_decode.inc) can batch the two
+ * matvecs above it across lanes and still run this exact per-lane tail. */
+static void indexer_score_topk(
+        bool        * allowed,
+        const float * q,
+        float       * weights,
+        float       * scores,
+        const float * index_comp,
+        uint32_t      n_comp,
+        uint32_t      top_k,
+        uint32_t      n_head,
+        uint32_t      head_dim) {
+    const float scale = 1.0f / sqrtf((float)(head_dim * n_head));
+    for (uint32_t h = 0; h < n_head; h++) weights[h] *= scale;
+
+    for (uint32_t c = 0; c < n_comp; c++) {
+        const float *kv = index_comp + (uint64_t)c * head_dim;
+        float s = 0.0f;
+        for (uint32_t h = 0; h < n_head; h++) {
+            const float *qh = q + (uint64_t)h * head_dim;
+            float dot = dot_f32(kv, qh, head_dim);
+            if (dot < 0.0f) dot = 0.0f;
+            s += dot * weights[h];
+        }
+        scores[c] = s;
+    }
+
+    for (uint32_t k = 0; k < top_k; k++) {
+        uint32_t best = 0;
+        float best_score = DS4_NEG_INF;
+        for (uint32_t c = 0; c < n_comp; c++) {
+            if (!allowed[c] && scores[c] > best_score) {
+                best = c;
+                best_score = scores[c];
+            }
+        }
+        allowed[best] = true;
+    }
+}
+
 static bool *indexer_allowed_decode_one_decode_scratch(
         const ds4_model         * model,
         const ds4_layer_weights * layer,
@@ -9186,32 +9256,7 @@ static bool *indexer_allowed_decode_one_decode_scratch(
     dsv4_indexer_qat_rows_inplace_cpu(q, n_head, head_dim);
 
     matvec_any_decode_scratch(weights, model, layer->indexer_proj, cur, scratch);
-    const float scale = 1.0f / sqrtf((float)(head_dim * n_head));
-    for (uint32_t h = 0; h < n_head; h++) weights[h] *= scale;
-
-    for (uint32_t c = 0; c < n_comp; c++) {
-        const float *kv = index_comp + (uint64_t)c * head_dim;
-        float s = 0.0f;
-        for (uint32_t h = 0; h < n_head; h++) {
-            const float *qh = q + (uint64_t)h * head_dim;
-            float dot = dot_f32(kv, qh, head_dim);
-            if (dot < 0.0f) dot = 0.0f;
-            s += dot * weights[h];
-        }
-        scores[c] = s;
-    }
-
-    for (uint32_t k = 0; k < top_k; k++) {
-        uint32_t best = 0;
-        float best_score = DS4_NEG_INF;
-        for (uint32_t c = 0; c < n_comp; c++) {
-            if (!allowed[c] && scores[c] > best_score) {
-                best = c;
-                best_score = scores[c];
-            }
-        }
-        allowed[best] = true;
-    }
+    indexer_score_topk(allowed, q, weights, scores, index_comp, n_comp, top_k, n_head, head_dim);
 
     return allowed;
 }

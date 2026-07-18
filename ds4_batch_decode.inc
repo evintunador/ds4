@@ -441,17 +441,37 @@ static DS4_MAYBE_UNUSED ds4_batch_impls ds4_batch_impls_naive(void) {
 
 #include "ds4_batch_dense_proj.inc"
 #include "ds4_batch_attn_ffn.inc"
+#include "ds4_batch_control.inc"
 #include "ds4_batch_moe.inc"
 #include "ds4_batch_head.inc"
 
+/* Every stage that streams shared weights has a batched kernel here.  The
+ * stages left on their naive impls are per-lane BY CONSTRUCTION -- there is
+ * no cross-lane-shareable read for a batched kernel to amortize, so the
+ * naive per-lane loop IS the batched form:
+ *
+ *   EMBED        one embedding-row gather per lane (rows differ per token)
+ *                plus per-lane HC memcpy fan-out.
+ *   ATTN_NORM    one RMSNorm per lane; the only shared read is the 16KB
+ *                norm-weight vector, L2-resident regardless.
+ *   ROPE_KV_PUSH pos-dependent elementwise rotate + per-lane KV append.
+ *   ATTN_ROWS    attention over the lane's OWN KV cache; no two lanes read
+ *                the same data.
+ *   FFN_POST     per-lane elementwise sum + HC post with per-lane post/comb
+ *                coefficients.
+ */
 static DS4_MAYBE_UNUSED ds4_batch_impls ds4_batch_impls_best(void) {
     ds4_batch_impls impls = ds4_batch_impls_naive();
-    impls.fn[DS4_BSTAGE_Q_PROJ]    = ds4_bstage_batch_q_proj;
-    impls.fn[DS4_BSTAGE_KV_PROJ]   = ds4_bstage_batch_kv_proj;
-    impls.fn[DS4_BSTAGE_ATTN_OUT]  = ds4_bstage_batch_attn_out;
-    impls.fn[DS4_BSTAGE_MOE_ROUTED] = ds4_bstage_batch_moe_routed;
-    impls.fn[DS4_BSTAGE_FFN_SHARED] = ds4_bstage_batch_ffn_shared;
-    impls.fn[DS4_BSTAGE_LOGITS]    = ds4_bstage_batch_logits;
+    impls.fn[DS4_BSTAGE_ATTN_HC_PRE]     = ds4_bstage_batch_attn_hc_pre;
+    impls.fn[DS4_BSTAGE_Q_PROJ]          = ds4_bstage_batch_q_proj;
+    impls.fn[DS4_BSTAGE_KV_PROJ]         = ds4_bstage_batch_kv_proj;
+    impls.fn[DS4_BSTAGE_COMPRESSORS]     = ds4_bstage_batch_compressors;
+    impls.fn[DS4_BSTAGE_INDEXER]         = ds4_bstage_batch_indexer;
+    impls.fn[DS4_BSTAGE_ATTN_OUT]        = ds4_bstage_batch_attn_out;
+    impls.fn[DS4_BSTAGE_FFN_HC_PRE_NORM] = ds4_bstage_batch_ffn_hc_pre_norm;
+    impls.fn[DS4_BSTAGE_MOE_ROUTED]      = ds4_bstage_batch_moe_routed;
+    impls.fn[DS4_BSTAGE_FFN_SHARED]      = ds4_bstage_batch_ffn_shared;
+    impls.fn[DS4_BSTAGE_LOGITS]          = ds4_bstage_batch_logits;
     return impls;
 }
 
