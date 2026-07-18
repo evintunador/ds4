@@ -4792,6 +4792,13 @@ static void append_cors_headers(buf *h) {
         "Access-Control-Allow-Headers: *\r\n");
 }
 
+/* Which session slot the worker thread currently has bound, for the
+ * X-DS4-Slot response header.  A fronting scheduler uses it to prefer
+ * requests whose conversation is already resident (slot affinity).  Set only
+ * by the worker via server_bind_slot(); client threads (parse errors etc.)
+ * keep -1 and emit no header. */
+static __thread int current_slot_index = -1;
+
 static bool http_response(int fd, bool enable_cors, int code, const char *type, const char *body) {
     const char *reason = code == 200 ? "OK" :
                          code == 204 ? "No Content" :
@@ -4810,6 +4817,8 @@ static bool http_response(int fd, bool enable_cors, int code, const char *type, 
         buf_puts(&h, type);
         buf_puts(&h, "\r\n");
     }
+    if (current_slot_index >= 0)
+        buf_printf(&h, "X-DS4-Slot: %d\r\n", current_slot_index);
     if (enable_cors) append_cors_headers(&h);
     buf_puts(&h, "Connection: close\r\n\r\n");
     bool ok = send_all(fd, h.ptr, h.len);
@@ -4884,6 +4893,8 @@ static bool sse_headers(int fd, bool enable_cors) {
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: text/event-stream\r\n"
         "Cache-Control: no-cache\r\n");
+    if (current_slot_index >= 0)
+        buf_printf(&h, "X-DS4-Slot: %d\r\n", current_slot_index);
     if (enable_cors) append_cors_headers(&h);
     buf_puts(&h, "Connection: close\r\n\r\n");
     bool ok = send_all(fd, h.ptr, h.len);
@@ -10014,6 +10025,7 @@ static void server_bind_slot(server *s, session_slot *slot) {
         s->cur = slot;
         s->kv.continued_last_store_tokens = slot->continued_last_store_tokens;
     }
+    current_slot_index = (int)(slot - s->slots);
     slot->last_used = ++s->slot_clock;
 }
 
