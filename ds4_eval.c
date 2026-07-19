@@ -1205,7 +1205,6 @@ typedef struct {
     float top_p;
     float min_p;
     uint64_t seed;
-    uint64_t rng_state;
     int pause_ms;
     int power_percent;
     uint32_t prefill_chunk;
@@ -1559,8 +1558,6 @@ static eval_config parse_options(int argc, char **argv) {
             c.min_p = parse_float_arg(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
         } else if (!strcmp(arg, "--seed")) {
             c.seed = parse_u64_arg(need_arg(&i, argc, argv, arg), arg);
-        } else if (!strcmp(arg, "--rng-state")) {
-            c.rng_state = parse_u64_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--trace")) {
             c.trace_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--regrade-trace")) {
@@ -3621,6 +3618,19 @@ static void eval_prefill_progress(void *ud, const char *event, int current, int 
     if (paused_sec > 0.0) ui->phase_start_sec += paused_sec;
 }
 
+/* Every case samples from its own RNG stream derived from (seed, case) via
+ * a splitmix64 step.  With bitwise-identical logits this makes the token
+ * stream of a case a pure function of (seed, case): subsets, resumed runs,
+ * and B>1 batched evaluation all reproduce the exact per-case streams of a
+ * full B=1 run, so partial runs are trivially resumable and a batched
+ * aggregate score is directly comparable per question. */
+static uint64_t eval_case_rng(uint64_t seed, int case_idx) {
+    uint64_t z = seed + ((uint64_t)case_idx + 1) * 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
 static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
                                     const eval_config *cfg, eval_ui *ui,
                                     FILE *trace, int idx, uint64_t *rng) {
@@ -4217,12 +4227,7 @@ int main(int argc, char **argv) {
     bool split_ui = !cfg.plain && isatty(STDOUT_FILENO);
     tui_start(&ui, eval_cases, ncases, cfg.max_tokens, split_ui);
 
-    /* Sampling draws from one RNG stream threaded through every case, so a
-     * partial run cannot normally be continued.  --rng-state <u64> restores
-     * the stream from the "rng_state_after" trace checkpoint of the last
-     * completed case; combined with --case-sequence for the remaining cases
-     * it reproduces the exact token streams of an uninterrupted run. */
-    uint64_t rng = cfg.rng_state ? cfg.rng_state : cfg.seed;
+    uint64_t rng = cfg.seed;
     int rc = 0;
     int next = 0;
     int sequence_pos = 0;
@@ -4243,6 +4248,7 @@ int main(int argc, char **argv) {
             ui.selected_case = next;
         }
 
+        rng = eval_case_rng(cfg.seed, next);
         eval_run_result result = run_one_case(engine, session, &cfg, &ui, trace, next, &rng);
         if (result == EVAL_RUN_ERROR) {
             rc = 1;
@@ -4250,13 +4256,12 @@ int main(int argc, char **argv) {
         }
         if (result == EVAL_RUN_QUIT) break;
         if (trace && cfg.plain) {
-            /* Resume checkpoint: plain mode only, written only after the
-             * case above ran to completion (a kill mid-case leaves none),
-             * so the last one present in a killed run's trace is always
-             * safe.  TUI runs can stop/switch cases mid-stream, which
-             * would checkpoint a mid-case RNG, so they get none. */
-            fprintf(trace, "rng_state_after: case %d state %llu\n\n",
-                    next + 1, (unsigned long long)rng);
+            /* Resume marker: plain mode only, written only after the case
+             * above ran to completion (a kill mid-case leaves none), so
+             * the last one in a killed run's trace is always safe.  With
+             * per-case RNG, resuming needs nothing but the remaining case
+             * numbers via --case-sequence. */
+            fprintf(trace, "case_complete: %d\n\n", next + 1);
             fflush(trace);
         }
         /* A successful case should advance to the next pending benchmark.  If a

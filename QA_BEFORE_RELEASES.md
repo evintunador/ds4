@@ -106,8 +106,8 @@ from timing runs, and record hardware and thermal conditions for timing.
 - Run the answer extractor gate: `./ds4-eval --self-test-extractors`.
 - Run the deterministic four-question integration check:
   `./ds4-eval -m ds4flash.gguf --plain --questions 4 --tokens 8192 --temp 1.0 --seed 1`.
-  The gate is **4/4**: q1 `PASSED`/6266/`B`, q2 `PASSED`/942/`C`, q3
-  `PASSED`/1108/`70`, q4 `PASSED`/7771/`C`.  GREEN as of 2026-07-19 (owner
+  The gate is **4/4**: q1 `PASSED`/1724/`B`, q2 `PASSED`/439/`C`, q3
+  `PASSED`/840/`70`, q4 `PASSED`/6946/`C`.  GREEN as of 2026-07-19 (owner
   delegated the color call after reviewing the investigation).  History: the
   old `--temp 0 --tokens 2048` form went red on 2026-07-18; investigation
   showed a double harness artifact, not a model regression — (1) argmax
@@ -115,11 +115,23 @@ from timing runs, and record hardware and thermal conditions for timing.
   commits, even at 8192 tokens with the forced `</think>` escape), and (2)
   the old token-count table was recorded upstream in May on other hardware,
   ~68 engine commits before our fork base, so exact counts could never
-  reproduce.  q1 and q4 both pass under seeded sampling.  Determinism of the
-  seeded form verified: 3 consecutive runs, byte-identical traces (modulo
-  timestamps).  The baseline table in README.md is machine/build/model-pinned;
-  re-record it (3x determinism check included) after any engine-numerics
-  change or upstream sync instead of chasing stale counts.
+  reproduce.  q1 and q4 both pass under seeded sampling.  Since 2026-07-19
+  each case draws from its own `(seed, case)`-derived RNG stream (per-case
+  splitmix64 reseed), so any `--case-sequence` subset reproduces the exact
+  per-case streams of a full run — verified byte-identical both run-to-run
+  and subset-vs-full.  The baseline table in README.md is
+  machine/build/model-pinned; re-record it (with determinism + subset spot
+  checks) after any engine-numerics change or upstream sync instead of
+  chasing stale counts.
+- Downstream quality tiers (design, 2026-07-19): (1) parity referees prove
+  batch==B=1 bitwise at the logits level; (2) the q1-q4 gate above pins the
+  B=1 stack's exact token streams; (3) the full 92-question B=1 run
+  (`tests/run_full92_ci.sh`, traces in `tests/eval-ci/`) is the accuracy
+  baseline; (4) a future B>1 batched eval must reproduce (3) token-for-token
+  per question (same per-case RNG + bitwise kernels — any discordant case is
+  a batching bug); (5) across intentional numerics changes, compare paired
+  per-question outcomes (McNemar-style) against a seed-variance noise floor
+  measured with extra seeds (`SEEDS="1 2 3" tests/run_full92_ci.sh`).
 - The 32k continuous-batching regime remains deferred; it is not a blocker for
   the current Metal development gate.  Record that deferral explicitly rather
   than implying it was run.

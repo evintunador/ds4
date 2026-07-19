@@ -621,24 +621,33 @@ The gate uses seeded sampling rather than `--temp 0`: pure argmax sends the
 model into a non-terminating reasoning loop on q1 (verified at both 2048 and
 8192 token budgets — it derives the right answer, then re-derives it forever),
 so greedy pass/fail was an artifact of what the extractor found in truncated
-text. Seeded sampling at these settings is fully deterministic: three
-back-to-back runs produced byte-identical traces (modulo timestamps).
+text.
+
+Each case samples from its own RNG stream derived from `(seed, case)`, so a
+case's token stream is a pure function of the seed, the case number, and the
+engine numerics. Verified: back-to-back full runs are byte-identical (modulo
+timestamps), and a case run alone via `--case-sequence` is byte-identical to
+the same case inside a full run. This is what makes killed runs resumable and
+makes a future B>1 batched evaluation comparable per question against B=1
+traces (the batched kernels are held bitwise-equal to B=1 by the parity
+referees, and per-case seeding removes the run-order dependence).
 
 The generated-token counts must stay aligned with the baseline. This baseline
 is machine- and build-pinned (recorded 2026-07-19 on an M5 Max 128GB, Metal
 backend, branch `continuous-batching`, model
 `DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix.gguf`);
 re-record it after any upstream sync or engine-numerics change rather than
-chasing exact counts recorded elsewhere — the previous table (q1 `B`@2048 cap,
-q2 438, q3 666, q4 miss) was recorded upstream in May on different hardware
-and predated ~68 engine commits, which is why it could never reproduce here:
+chasing exact counts recorded elsewhere — the original upstream table (q1
+`B`@2048 cap, q2 438, q3 666, q4 miss) was recorded in May on different
+hardware and predated ~68 engine commits, which is why it could never
+reproduce here:
 
 | Question | Expected state | Expected generated tokens | Expected given/correct |
 |---:|---|---:|---|
-| 1 | `PASSED` | 6266 | `B` / `B` |
-| 2 | `PASSED` | 942 | `C` / `C` |
-| 3 | `PASSED` | 1108 | `70` / `70` |
-| 4 | `PASSED` | 7771 | `C` / `C` |
+| 1 | `PASSED` | 1724 | `B` / `B` |
+| 2 | `PASSED` | 439 | `C` / `C` |
+| 3 | `PASSED` | 840 | `70` / `70` |
+| 4 | `PASSED` | 6946 | `C` / `C` |
 
 The first 75 embedded questions are interleaved as 25 GPQA Diamond, 25 audited
 SuperGPQA, and 25 AIME 2025 problems. The final 17 are an audited COMPSEC
