@@ -10539,6 +10539,27 @@ typedef struct {
     float *cpu_router_norm;
 } ds4_gpu_graph;
 
+/* Engine-owned scratch for continuous decode.  Each session keeps doing its
+ * stateful graph work against its own KV tensors; projection inputs and outputs
+ * are packed here only while sharing readonly weight streams across lanes. */
+typedef struct {
+    ds4_gpu_tensor *output_norm;
+    ds4_gpu_tensor *logits;
+    ds4_gpu_tensor *q_a_kv_in;
+    ds4_gpu_tensor *q_a_out;
+    ds4_gpu_tensor *kv_raw_out;
+    ds4_gpu_tensor *q_b_in;
+    ds4_gpu_tensor *q_b_out;
+    ds4_gpu_tensor *attn_low_in;
+    ds4_gpu_tensor *attn_out;
+    ds4_gpu_tensor *ffn_in;
+    ds4_gpu_tensor *shared_gate;
+    ds4_gpu_tensor *shared_up;
+    ds4_gpu_tensor *shared_mid;
+    ds4_gpu_tensor *shared_out;
+    uint32_t cap;
+} ds4_gpu_decode_batch_workspace;
+
 static bool graph_power_throttle_enabled(const ds4_gpu_graph *g) {
     return g && g->power_percent > 0 && g->power_percent < 100;
 }
@@ -14884,7 +14905,97 @@ static bool metal_graph_profile_router_selection(
     return true;
 }
 
-static bool metal_graph_encode_decode_layer(
+/* Batch-only boundary immediately before the q_a and KV projections.  HC
+ * mixing and normalization remain lane-local and stop at attn_norm. */
+static bool metal_graph_encode_decode_layer_q_a_kv_input(
+        ds4_gpu_graph          *g,
+        const ds4_model        *model,
+        const ds4_layer_weights *layer) {
+    const uint64_t hc_dim = (uint64_t)DS4_N_HC * DS4_N_EMBD;
+    const uint64_t mix_hc = 2ull * DS4_N_HC + (uint64_t)DS4_N_HC * DS4_N_HC;
+
+    bool ok = ds4_gpu_rms_norm_plain_tensor(g->flat_hc, g->cur_hc,
+                                             (uint32_t)hc_dim, DS4_RMS_EPS) != 0;
+    if (ok) ok = metal_graph_matmul_plain_tensor(g->hc_mix, model,
+                                                  layer->hc_attn_fn,
+                                                  hc_dim, mix_hc,
+                                                  g->flat_hc, 1);
+    const bool fuse_hc_norm =
+        DS4_N_HC == 4 &&
+        !metal_graph_use_reference_hc_decode() &&
+        !metal_graph_use_reference_hc_norm_decode();
+    if (ok && fuse_hc_norm) {
+        ok = ds4_gpu_hc_split_weighted_sum_norm_tensor(
+                g->attn_cur, g->attn_norm, g->hc_split, g->hc_mix, g->cur_hc,
+                model->map, model->size,
+                layer->hc_attn_scale->abs_offset,
+                layer->hc_attn_base->abs_offset,
+                layer->attn_norm->abs_offset,
+                DS4_N_EMBD, DS4_N_HC, DS4_N_HC_SINKHORN_ITER,
+                DS4_HC_EPS, DS4_RMS_EPS) != 0;
+    } else if (ok) {
+        ok = metal_graph_decode_hc_pre(g->attn_cur, g->hc_split, g->hc_mix,
+                                        g->cur_hc, model,
+                                        layer->hc_attn_scale->abs_offset,
+                                        layer->hc_attn_base->abs_offset);
+    }
+    if (ok && !fuse_hc_norm) {
+        ok = ds4_gpu_rms_norm_weight_tensor(g->attn_norm, g->attn_cur,
+                                             model->map, model->size,
+                                             layer->attn_norm->abs_offset,
+                                             DS4_N_EMBD, DS4_RMS_EPS) != 0;
+    }
+    return ok;
+}
+
+/* Once exact-batched q_a and KV rows have been scattered back to their owning
+ * graphs, normalize them lane-locally for the existing q_b batch and suffix. */
+static bool metal_graph_encode_decode_layer_q_b_input(
+        ds4_gpu_graph          *g,
+        const ds4_model        *model,
+        const ds4_layer_weights *layer) {
+    const uint64_t q_rank = layer->attn_q_a->dim[1];
+    const bool qkv_rms_fused = !metal_graph_use_reference_qkv_norm();
+    bool ok = true;
+
+    if (qkv_rms_fused) {
+        ok = ds4_gpu_dsv4_qkv_rms_norm_rows_tensor(
+                g->qr_norm, g->qr, model->map, model->size,
+                layer->attn_q_a_norm->abs_offset, (uint32_t)q_rank,
+                g->kv, g->kv_raw, layer->attn_kv_a_norm->abs_offset,
+                DS4_N_HEAD_DIM, 1, DS4_RMS_EPS) != 0;
+    } else {
+        ok = ds4_gpu_rms_norm_weight_tensor(g->qr_norm, g->qr,
+                                             model->map, model->size,
+                                             layer->attn_q_a_norm->abs_offset,
+                                             (uint32_t)q_rank,
+                                             DS4_RMS_EPS) != 0;
+        if (ok) {
+            ok = ds4_gpu_rms_norm_weight_tensor(g->kv, g->kv_raw,
+                                                 model->map, model->size,
+                                                 layer->attn_kv_a_norm->abs_offset,
+                                                 DS4_N_HEAD_DIM,
+                                                 DS4_RMS_EPS) != 0;
+        }
+    }
+    return ok;
+}
+
+/* Batch-only seam after shared-down has been scattered.  Preserve all
+ * per-lane steering/materialization choices and perform only the final HC
+ * combination here. */
+static bool metal_graph_encode_decode_layer_shared_out_ready(
+        ds4_gpu_graph *g,
+        uint32_t       il,
+        uint32_t       pos) {
+    if (metal_graph_needs_ffn_out(g, il, pos)) return false;
+    return ds4_gpu_hc_expand_add_split_tensor(
+            g->after_ffn_hc, g->routed_out, g->shared_out,
+            g->after_attn_hc, g->hc_split,
+            DS4_N_EMBD, DS4_N_HC) != 0;
+}
+
+static bool metal_graph_encode_decode_layer_impl(
         ds4_gpu_graph  *g,
         const ds4_model        *model,
         const ds4_layer_weights *layer,
@@ -14894,7 +15005,11 @@ static bool metal_graph_encode_decode_layer(
         uint32_t                raw_cap,
         uint32_t                raw_row,
         uint32_t                n_raw,
-        int                     token) {
+        int                     token,
+        bool                    q_b_ready,
+        bool                    attn_output_b_ready,
+        bool                    stop_after_attn_low,
+        bool                    stop_before_shared_gate_up) {
     const uint64_t hc_dim = (uint64_t)DS4_N_HC * DS4_N_EMBD;
     const uint64_t mix_hc = 2ull * DS4_N_HC + (uint64_t)DS4_N_HC * DS4_N_HC;
     const uint64_t q_rank = layer->attn_q_a->dim[1];
@@ -14917,6 +15032,13 @@ static bool metal_graph_encode_decode_layer(
         attn_factor /= 1.0f + 0.1f * logf(1.0f / freq_scale);
     }
     const bool qkv_rms_fused = !metal_graph_use_reference_qkv_norm();
+    const bool fuse_hc_norm =
+        DS4_N_HC == 4 &&
+        !metal_graph_use_reference_hc_decode() &&
+        !metal_graph_use_reference_hc_norm_decode();
+    const bool fuse_attn_out_hc =
+        !metal_graph_directional_steering_attn_enabled(g) &&
+        !metal_graph_use_reference_attn_out_hc();
 
     bool ok = true;
     const bool decode_stage_profile = metal_graph_decode_stage_profile_enabled(il);
@@ -14926,13 +15048,11 @@ static bool metal_graph_encode_decode_layer(
             ok = metal_graph_layer_stage_profile_boundary("decode", (name), il, pos, 1, &decode_stage_t0); \
         } \
     } while (0)
+    if (attn_output_b_ready) goto attn_output_b_scattered;
+    if (!q_b_ready) {
     if (ok) ok = ds4_gpu_rms_norm_plain_tensor(g->flat_hc, g->cur_hc, (uint32_t)hc_dim, DS4_RMS_EPS) != 0;
     if (ok) ok = metal_graph_matmul_plain_tensor(g->hc_mix, model, layer->hc_attn_fn,
                                                  hc_dim, mix_hc, g->flat_hc, 1);
-    const bool fuse_hc_norm =
-        DS4_N_HC == 4 &&
-        !metal_graph_use_reference_hc_decode() &&
-        !metal_graph_use_reference_hc_norm_decode();
     if (ok && fuse_hc_norm) {
         ok = ds4_gpu_hc_split_weighted_sum_norm_tensor(g->attn_cur,
                                                          g->attn_norm,
@@ -15053,6 +15173,7 @@ static bool metal_graph_encode_decode_layer(
     if (ok) {
         metal_graph_debug_dump_tensor("Qraw", g->q, q_dim, il, pos);
     }
+    }
     const bool decode_q_norm_debug = metal_graph_debug_wants("Qnorm", il, pos);
     bool decode_q_norm_rope_fused = false;
     if (ok && !decode_q_norm_debug) {
@@ -15088,7 +15209,7 @@ static bool metal_graph_encode_decode_layer(
     if (ok) {
         metal_graph_debug_dump_tensor("Qcur", g->q, q_dim, il, pos);
     }
-    if (!qkv_rms_fused) {
+    if (!qkv_rms_fused && !q_b_ready) {
         if (ok) ok = ds4_gpu_matmul_q8_0_tensor(g->kv_raw, model->map, model->size,
                                                   layer->attn_kv->abs_offset,
                                                   DS4_N_EMBD, DS4_N_HEAD_DIM,
@@ -15483,10 +15604,7 @@ static bool metal_graph_encode_decode_layer(
     if (ok) {
         metal_graph_debug_dump_tensor("kqv_back", g->heads, q_dim, il, pos);
     }
-    const bool fuse_attn_out_hc =
-        !metal_graph_directional_steering_attn_enabled(g) &&
-        !metal_graph_use_reference_attn_out_hc();
-    if (ok && fuse_attn_out_hc) {
+    if (ok && (stop_after_attn_low || fuse_attn_out_hc)) {
         ok = ds4_gpu_attention_output_low_q8_tensor(g->attn_low,
                                                       model->map,
                                                       model->size,
@@ -15495,7 +15613,7 @@ static bool metal_graph_encode_decode_layer(
                                                       rank,
                                                       n_groups,
                                                       g->heads) != 0;
-        if (ok) {
+        if (ok && !stop_after_attn_low) {
             ok = ds4_gpu_matmul_q8_0_hc_expand_tensor(g->after_attn_hc,
                                                         g->attn_out,
                                                         model->map,
@@ -15522,6 +15640,8 @@ static bool metal_graph_encode_decode_layer(
                                                         n_groups, DS4_N_EMBD,
                                                         g->heads, 1) != 0;
     }
+    if (stop_after_attn_low) return ok;
+attn_output_b_scattered:
     DS4_METAL_PROFILE_DECODE_STAGE("attn_output");
     if (ok) {
         metal_graph_debug_dump_tensor("attn_low", g->attn_low, (uint64_t)n_groups * rank, il, pos);
@@ -15532,7 +15652,7 @@ static bool metal_graph_encode_decode_layer(
     if (ok && metal_graph_directional_steering_attn_enabled(g)) {
         ok = metal_graph_apply_directional_steering_attn(g, g->attn_out, il, 1);
     }
-    if (ok && !fuse_attn_out_hc) {
+    if (ok && (attn_output_b_ready || !fuse_attn_out_hc)) {
         ok = ds4_gpu_hc_expand_tensor(g->after_attn_hc, g->attn_out, g->cur_hc,
                                         g->hc_post, g->hc_comb, DS4_N_EMBD, DS4_N_HC) != 0;
     }
@@ -15691,6 +15811,11 @@ static bool metal_graph_encode_decode_layer(
         metal_graph_decode_cuda_selected_slots_expected(g, layer) &&
         layer->ffn_gate_tid2eid == NULL &&
         getenv("DS4_MOE_REPLAY_SELECTED_IDS") == NULL;
+    if (stop_before_shared_gate_up &&
+        (selected_readahead_shared_delay || overlap_selected_shared ||
+         cuda_stream_selected_load)) {
+        return false;
+    }
     if (cuda_stream_selected_load) {
         ok = metal_graph_decode_cuda_selected_load(g,
                                                    model,
@@ -16028,6 +16153,7 @@ static bool metal_graph_encode_decode_layer(
     if (ok) {
         metal_graph_debug_dump_tensor("ffn_moe_out", g->routed_out, DS4_N_EMBD, il, pos);
     }
+    if (stop_before_shared_gate_up) return ok;
     if (ok && fuse_shared_gate_up) {
         ok = ds4_gpu_shared_gate_up_swiglu_q8_0_tensor(g->shared_gate,
                                                          g->shared_up,
@@ -16112,12 +16238,31 @@ static bool metal_graph_encode_decode_layer(
     return ok;
 }
 
-/* Encode the final HC collapse, output norm, and vocab projection on Metal. */
-static bool metal_graph_encode_output_head(
+/* Preserve the release singleton entry point and every existing caller. */
+static bool metal_graph_encode_decode_layer(
+        ds4_gpu_graph          *g,
+        const ds4_model        *model,
+        const ds4_layer_weights *layer,
+        uint32_t                il,
+        uint32_t                pos,
+        ds4_gpu_tensor         *raw_cache,
+        uint32_t                raw_cap,
+        uint32_t                raw_row,
+        uint32_t                n_raw,
+        int                     token) {
+    return metal_graph_encode_decode_layer_impl(g, model, layer, il, pos,
+                                                 raw_cache, raw_cap, raw_row,
+                                                 n_raw, token, false,
+                                                 false, false, false);
+}
+
+/* Encode the final HC collapse and output norm, stopping before the large Q8
+ * vocabulary projection so independent session rows can share that weight
+ * stream without sharing any graph or KV state. */
+static bool metal_graph_encode_output_head_pre(
         ds4_gpu_graph *g,
         const ds4_model       *model,
-        const ds4_weights     *weights,
-        uint64_t               vocab_dim) {
+        const ds4_weights     *weights) {
     const uint64_t hc_dim = (uint64_t)DS4_N_HC * DS4_N_EMBD;
     bool ok = ds4_gpu_rms_norm_plain_tensor(g->flat_hc, g->cur_hc, (uint32_t)hc_dim, DS4_RMS_EPS) != 0;
     if (ok) ok = ds4_gpu_matmul_f16_tensor(g->output_pre,
@@ -16160,7 +16305,15 @@ static bool metal_graph_encode_output_head(
     if (ok) {
         metal_graph_debug_dump_tensor("result_norm", g->output_norm, DS4_N_EMBD, DS4_N_LAYER, 0);
     }
-    if (ok) ok = ds4_gpu_matmul_q8_0_tensor(g->logits,
+    return ok;
+}
+
+static bool metal_graph_encode_output_projection(
+        ds4_gpu_graph *g,
+        const ds4_model       *model,
+        const ds4_weights     *weights,
+        uint64_t               vocab_dim) {
+    bool ok = ds4_gpu_matmul_q8_0_tensor(g->logits,
                                               model->map,
                                               model->size,
                                               weights->output->abs_offset,
@@ -16172,6 +16325,16 @@ static bool metal_graph_encode_output_head(
         metal_graph_debug_dump_tensor("result_output", g->logits, vocab_dim, DS4_N_LAYER, 0);
     }
     return ok;
+}
+
+/* Encode the final HC collapse, output norm, and vocab projection on Metal. */
+static bool metal_graph_encode_output_head(
+        ds4_gpu_graph *g,
+        const ds4_model       *model,
+        const ds4_weights     *weights,
+        uint64_t               vocab_dim) {
+    return metal_graph_encode_output_head_pre(g, model, weights) &&
+           metal_graph_encode_output_projection(g, model, weights, vocab_dim);
 }
 
 /* Batched output head for speculative verification.
@@ -19547,6 +19710,214 @@ static bool metal_graph_eval_token_raw_swa(
     return ok;
 }
 
+/* Layer-major continuous decode.  The readonly q_a, KV, q_b, and attention
+ * output-b weight streams are shared across lanes; normalization and every
+ * cache-mutating stage still run against the owning session graph. */
+static bool metal_graph_eval_batch_to_output_norm(
+        ds4_gpu_decode_batch_workspace *work,
+        ds4_gpu_graph                 **graphs,
+        const ds4_model                *model,
+        const ds4_weights              *weights,
+        const int                      *tokens,
+        const uint32_t                 *positions,
+        uint32_t                        n_lanes) {
+    const uint64_t q_rank = weights->layer[0].attn_q_a->dim[1];
+    const uint64_t q_dim = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM;
+    const uint64_t attn_norm_row_bytes = (uint64_t)DS4_N_EMBD * sizeof(float);
+    const uint64_t q_a_row_bytes = q_rank * sizeof(float);
+    const uint64_t kv_raw_row_bytes = (uint64_t)DS4_N_HEAD_DIM * sizeof(float);
+    const uint64_t q_in_row_bytes = q_rank * sizeof(float);
+    const uint64_t q_out_row_bytes = q_dim * sizeof(float);
+    const uint64_t attn_low_dim =
+        weights->layer[0].attn_output_b->dim[0];
+    const uint64_t attn_low_row_bytes = attn_low_dim * sizeof(float);
+    const uint64_t attn_out_row_bytes = (uint64_t)DS4_N_EMBD * sizeof(float);
+    const uint64_t shared_dim = weights->layer[0].ffn_gate_shexp->dim[1];
+    const uint64_t ffn_row_bytes = (uint64_t)DS4_N_EMBD * sizeof(float);
+
+    bool ok = ds4_gpu_begin_commands() != 0;
+    for (uint32_t lane = 0; ok && lane < n_lanes; lane++) {
+        ok = ds4_gpu_embed_token_hc_tensor(
+                graphs[lane]->cur_hc,
+                model->map, model->size,
+                weights->token_embd->abs_offset,
+                (uint32_t)weights->token_embd->dim[1],
+                (uint32_t)tokens[lane], DS4_N_EMBD, DS4_N_HC) != 0;
+    }
+
+    const uint32_t split_after_layers = metal_graph_token_split_after_layers();
+    for (uint32_t il = 0; ok && il < DS4_N_LAYER; il++) {
+        const ds4_layer_weights *layer = &weights->layer[il];
+        for (uint32_t lane = 0; ok && lane < n_lanes; lane++) {
+            ok = metal_graph_encode_decode_layer_q_a_kv_input(graphs[lane],
+                                                               model, layer);
+        }
+        for (uint32_t lane = 0; ok && lane < n_lanes; lane++) {
+            ok = ds4_gpu_tensor_copy(work->q_a_kv_in,
+                                     (uint64_t)lane * attn_norm_row_bytes,
+                                     graphs[lane]->attn_norm, 0,
+                                     attn_norm_row_bytes) != 0;
+        }
+        if (ok) {
+            ok = ds4_gpu_matmul_q8_0_decode_batch_tensor(
+                    work->q_a_out, model->map, model->size,
+                    layer->attn_q_a->abs_offset,
+                    DS4_N_EMBD, q_rank, work->q_a_kv_in, n_lanes) != 0;
+        }
+        if (ok) {
+            ok = ds4_gpu_matmul_q8_0_decode_batch_tensor(
+                    work->kv_raw_out, model->map, model->size,
+                    layer->attn_kv->abs_offset,
+                    DS4_N_EMBD, DS4_N_HEAD_DIM,
+                    work->q_a_kv_in, n_lanes) != 0;
+        }
+        for (uint32_t lane = 0; ok && lane < n_lanes; lane++) {
+            ok = ds4_gpu_tensor_copy(graphs[lane]->qr, 0,
+                                     work->q_a_out,
+                                     (uint64_t)lane * q_a_row_bytes,
+                                     q_a_row_bytes) != 0;
+            if (ok) {
+                ok = ds4_gpu_tensor_copy(graphs[lane]->kv_raw, 0,
+                                         work->kv_raw_out,
+                                         (uint64_t)lane * kv_raw_row_bytes,
+                                         kv_raw_row_bytes) != 0;
+            }
+        }
+        for (uint32_t lane = 0; ok && lane < n_lanes; lane++) {
+            ok = metal_graph_encode_decode_layer_q_b_input(graphs[lane],
+                                                            model, layer);
+        }
+        for (uint32_t lane = 0; ok && lane < n_lanes; lane++) {
+            ok = ds4_gpu_tensor_copy(work->q_b_in,
+                                     (uint64_t)lane * q_in_row_bytes,
+                                     graphs[lane]->qr_norm, 0,
+                                     q_in_row_bytes) != 0;
+        }
+        if (ok) {
+            ok = ds4_gpu_matmul_q8_0_decode_batch_tensor(
+                    work->q_b_out, model->map, model->size,
+                    layer->attn_q_b->abs_offset,
+                    q_rank, q_dim, work->q_b_in, n_lanes) != 0;
+        }
+        for (uint32_t lane = 0; ok && lane < n_lanes; lane++) {
+            ok = ds4_gpu_tensor_copy(graphs[lane]->q, 0,
+                                     work->q_b_out,
+                                     (uint64_t)lane * q_out_row_bytes,
+                                     q_out_row_bytes) != 0;
+        }
+
+        for (uint32_t lane = 0; ok && lane < n_lanes; lane++) {
+            ds4_gpu_graph *g = graphs[lane];
+            const uint32_t pos = positions[lane];
+            const uint32_t raw_row = pos % g->raw_cap;
+            const uint32_t n_raw = metal_graph_raw_span_for_batch(g, pos, 1);
+            ok = metal_graph_encode_decode_layer_impl(
+                    g, model, layer, il, pos, g->layer_raw_cache[il],
+                    g->raw_cap, raw_row, n_raw, tokens[lane], true,
+                    false, true, false);
+        }
+        for (uint32_t lane = 0; ok && lane < n_lanes; lane++) {
+            ok = ds4_gpu_tensor_copy(work->attn_low_in,
+                                     (uint64_t)lane * attn_low_row_bytes,
+                                     graphs[lane]->attn_low, 0,
+                                     attn_low_row_bytes) != 0;
+        }
+        if (ok) {
+            ok = ds4_gpu_matmul_q8_0_decode_batch_tensor(
+                    work->attn_out, model->map, model->size,
+                    layer->attn_output_b->abs_offset,
+                    attn_low_dim, DS4_N_EMBD,
+                    work->attn_low_in, n_lanes) != 0;
+        }
+        for (uint32_t lane = 0; ok && lane < n_lanes; lane++) {
+            ok = ds4_gpu_tensor_copy(graphs[lane]->attn_out, 0,
+                                     work->attn_out,
+                                     (uint64_t)lane * attn_out_row_bytes,
+                                     attn_out_row_bytes) != 0;
+        }
+        for (uint32_t lane = 0; ok && lane < n_lanes; lane++) {
+            ds4_gpu_graph *g = graphs[lane];
+            const uint32_t pos = positions[lane];
+            ok = metal_graph_encode_decode_layer_impl(
+                    g, model, layer, il, pos, NULL, 0, 0, 0,
+                    tokens[lane], true, true, false, true);
+        }
+        for (uint32_t lane = 0; ok && lane < n_lanes; lane++) {
+            ok = ds4_gpu_tensor_copy(work->ffn_in,
+                                     (uint64_t)lane * ffn_row_bytes,
+                                     graphs[lane]->ffn_norm, 0,
+                                     ffn_row_bytes) != 0;
+        }
+        bool fused_shared_gate_up = false;
+        if (ok &&
+            getenv("DS4_METAL_DISABLE_SHARED_GATE_UP_SWIGLU_FUSION") == NULL &&
+            getenv("DS4_METAL_DISABLE_SHARED_GATE_UP_DECODE_BATCH_FUSION") == NULL) {
+            fused_shared_gate_up =
+                ds4_gpu_shared_gate_up_swiglu_q8_0_decode_batch_tensor(
+                        work->shared_mid, model->map, model->size,
+                        layer->ffn_gate_shexp->abs_offset,
+                        layer->ffn_up_shexp->abs_offset,
+                        DS4_N_EMBD, shared_dim,
+                        work->ffn_in, n_lanes,
+                        DS4_SWIGLU_CLAMP_EXP) != 0;
+        }
+        if (ok && !fused_shared_gate_up) {
+            ok = ds4_gpu_matmul_q8_0_decode_batch_tensor(
+                    work->shared_gate, model->map, model->size,
+                    layer->ffn_gate_shexp->abs_offset,
+                    DS4_N_EMBD, shared_dim,
+                    work->ffn_in, n_lanes) != 0;
+            if (ok) {
+                ok = ds4_gpu_matmul_q8_0_decode_batch_tensor(
+                        work->shared_up, model->map, model->size,
+                        layer->ffn_up_shexp->abs_offset,
+                        DS4_N_EMBD, shared_dim,
+                        work->ffn_in, n_lanes) != 0;
+            }
+            if (ok) {
+                ok = ds4_gpu_swiglu_tensor(
+                        work->shared_mid, work->shared_gate, work->shared_up,
+                        (uint32_t)(n_lanes * shared_dim),
+                        DS4_SWIGLU_CLAMP_EXP, 1.0f) != 0;
+            }
+        }
+        if (ok) {
+            ok = ds4_gpu_matmul_q8_0_decode_batch_tensor(
+                    work->shared_out, model->map, model->size,
+                    layer->ffn_down_shexp->abs_offset,
+                    shared_dim, DS4_N_EMBD,
+                    work->shared_mid, n_lanes) != 0;
+        }
+        for (uint32_t lane = 0; ok && lane < n_lanes; lane++) {
+            ok = ds4_gpu_tensor_copy(graphs[lane]->shared_out, 0,
+                                     work->shared_out,
+                                     (uint64_t)lane * ffn_row_bytes,
+                                     ffn_row_bytes) != 0;
+        }
+        for (uint32_t lane = 0; ok && lane < n_lanes; lane++) {
+            ds4_gpu_graph *g = graphs[lane];
+            const uint32_t pos = positions[lane];
+            ok = metal_graph_encode_decode_layer_shared_out_ready(g, il, pos);
+            if (ok) {
+                ds4_gpu_tensor *tmp = g->cur_hc;
+                g->cur_hc = g->after_ffn_hc;
+                g->after_ffn_hc = tmp;
+            }
+        }
+        if (ok && split_after_layers != 0 && il + 1u == split_after_layers) {
+            ok = ds4_gpu_flush_commands() != 0;
+        }
+    }
+    for (uint32_t lane = 0; ok && lane < n_lanes; lane++) {
+        ok = metal_graph_encode_output_head_pre(graphs[lane], model, weights);
+    }
+    if (ok) ok = ds4_gpu_end_commands() != 0;
+    if (!ok && ds4_gpu_synchronize() == 0) {
+        fprintf(stderr, "ds4: Metal synchronize after layer-major batch eval failure also failed\n");
+    }
+    return ok;
+}
+
 static bool metal_graph_streaming_decode_prefill_wide_default(
         const ds4_weights *weights) {
     return DS4_MODEL_VARIANT == DS4_VARIANT_FLASH &&
@@ -21873,6 +22244,9 @@ struct ds4_engine {
     bool ssd_streaming;
     bool ssd_streaming_cold;
     ds4_distributed_options distributed;
+#ifndef DS4_NO_GPU
+    ds4_gpu_decode_batch_workspace decode_batch;
+#endif
     bool metal_ready;
     bool mtp_ready;
 };
@@ -26074,6 +26448,20 @@ void ds4_engine_close(ds4_engine *e) {
     if (e->mtp_ready) model_close(&e->mtp_model);
     model_close(&e->model);
 #ifndef DS4_NO_GPU
+    ds4_gpu_tensor_free(e->decode_batch.output_norm);
+    ds4_gpu_tensor_free(e->decode_batch.logits);
+    ds4_gpu_tensor_free(e->decode_batch.q_a_kv_in);
+    ds4_gpu_tensor_free(e->decode_batch.q_a_out);
+    ds4_gpu_tensor_free(e->decode_batch.kv_raw_out);
+    ds4_gpu_tensor_free(e->decode_batch.q_b_in);
+    ds4_gpu_tensor_free(e->decode_batch.q_b_out);
+    ds4_gpu_tensor_free(e->decode_batch.attn_low_in);
+    ds4_gpu_tensor_free(e->decode_batch.attn_out);
+    ds4_gpu_tensor_free(e->decode_batch.ffn_in);
+    ds4_gpu_tensor_free(e->decode_batch.shared_gate);
+    ds4_gpu_tensor_free(e->decode_batch.shared_up);
+    ds4_gpu_tensor_free(e->decode_batch.shared_mid);
+    ds4_gpu_tensor_free(e->decode_batch.shared_out);
     ds4_gpu_cleanup();
 #endif
     ds4_ssd_memory_lock_release(&e->simulated_memory);
@@ -27202,6 +27590,228 @@ static int ds4_session_eval_internal(ds4_session *s, int token, bool probe_mtp,
 
 int ds4_session_eval(ds4_session *s, int token, char *err, size_t errlen) {
     return ds4_session_eval_internal(s, token, true, err, errlen);
+}
+
+bool ds4_engine_decode_batch_supported(const ds4_engine *e) {
+#if defined(DS4_NO_GPU) || !defined(__APPLE__)
+    (void)e;
+    return false;
+#else
+    return e && e->backend == DS4_BACKEND_METAL && e->metal_ready &&
+           !e->ssd_streaming && !e->mtp_ready && !e->quality &&
+           e->weights.output &&
+           e->weights.output->type == DS4_TENSOR_Q8_0 &&
+           e->power_percent == 100 &&
+           getenv("DS4_METAL_GRAPH_DUMP_PREFIX") == NULL &&
+           getenv("DS4_METAL_DECODE_STAGE_PROFILE") == NULL &&
+           getenv("DS4_METAL_INDEXER_STAGE_PROFILE") == NULL &&
+           getenv("DS4_METAL_GRAPH_TOKEN_PROFILE") == NULL &&
+           getenv("DS4_METAL_HC_NORM_FUSION_CHECK") == NULL &&
+           getenv("DS4_METAL_PRO_Q4_CPU_ROUTER") == NULL &&
+           getenv("DS4_METAL_Q4_SELECTED_OVERLAP_SHARED") == NULL &&
+           getenv("DS4_MOE_REPLAY_SELECTED_IDS") == NULL &&
+           getenv("DS4_METAL_DISABLE_SHARED_GATE_UP_SWIGLU_FUSION") == NULL &&
+           getenv("DS4_METAL_DISABLE_SHARED_DOWN_HC_FUSION") == NULL &&
+           e->directional_steering_dirs == NULL &&
+           !metal_graph_q4_non_streaming_opt_in_enabled() &&
+           !g_expert_profile.active;
+#endif
+}
+
+int ds4_session_eval_batch(ds4_session *const *sessions,
+                           const int *tokens,
+                           uint32_t n_sessions,
+                           char *err,
+                           size_t errlen) {
+    if (!sessions || !tokens || n_sessions == 0 || n_sessions > 8) {
+        if (errlen) snprintf(err, errlen, "invalid decode batch");
+        return 1;
+    }
+    if (n_sessions == 1) {
+        return ds4_session_eval(sessions[0], tokens[0], err, errlen);
+    }
+
+    ds4_session *first = sessions[0];
+    ds4_engine *e = first ? first->engine : NULL;
+    if (!ds4_engine_decode_batch_supported(e)) {
+#if defined(DS4_NO_GPU) || !defined(__APPLE__)
+        if (errlen) snprintf(err, errlen, "exact decode batching requires Metal");
+#else
+        if (errlen) snprintf(err, errlen,
+                            "decode batch requires non-streaming Metal, Q8 output, MTP off, power 100, diagnostics off, and default expert routing");
+#endif
+        return 1;
+    }
+
+#if defined(DS4_NO_GPU) || !defined(__APPLE__)
+    /* The support predicate above is always false on this build. */
+    return 1;
+#else
+    for (uint32_t i = 0; i < n_sessions; i++) {
+        ds4_session *s = sessions[i];
+        if (!s || s->engine != e || s->distributed || ds4_session_is_cpu(s) ||
+            !s->checkpoint_valid || s->checkpoint.len < 0 ||
+            s->checkpoint.len >= s->ctx_size || tokens[i] < 0 ||
+            tokens[i] >= e->vocab.n_vocab) {
+            if (errlen) snprintf(err, errlen, "invalid decode batch lane %u", i);
+            return 1;
+        }
+        for (uint32_t j = 0; j < i; j++) {
+            if (sessions[j] == s) {
+                if (errlen) snprintf(err, errlen, "decode batch contains duplicate session lane %u", i);
+                return 1;
+            }
+        }
+        for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+            if (metal_graph_decode_cpu_router_applicable(
+                        &s->graph, &e->weights.layer[il]) ||
+                metal_graph_needs_ffn_out(
+                        &s->graph, il, (uint32_t)s->checkpoint.len)) {
+                if (errlen) snprintf(err, errlen,
+                                    "decode batch lane %u requires a lane-local FFN path",
+                                    i);
+                return 1;
+            }
+        }
+    }
+
+    ds4_gpu_decode_batch_workspace *work = &e->decode_batch;
+    if (work->cap < 8) {
+        ds4_gpu_tensor *output_norm =
+            ds4_gpu_tensor_alloc(8ull * DS4_N_EMBD * sizeof(float));
+        ds4_gpu_tensor *logits =
+            ds4_gpu_tensor_alloc(8ull * DS4_N_VOCAB * sizeof(float));
+        ds4_gpu_tensor *q_a_kv_in =
+            ds4_gpu_tensor_alloc(8ull * DS4_N_EMBD * sizeof(float));
+        ds4_gpu_tensor *q_a_out =
+            ds4_gpu_tensor_alloc(8ull * DS4_N_LORA_Q * sizeof(float));
+        ds4_gpu_tensor *kv_raw_out =
+            ds4_gpu_tensor_alloc(8ull * DS4_N_HEAD_DIM * sizeof(float));
+        ds4_gpu_tensor *q_b_in =
+            ds4_gpu_tensor_alloc(8ull * DS4_N_LORA_Q * sizeof(float));
+        ds4_gpu_tensor *q_b_out =
+            ds4_gpu_tensor_alloc(8ull * DS4_N_HEAD * DS4_N_HEAD_DIM * sizeof(float));
+        ds4_gpu_tensor *attn_low_in =
+            ds4_gpu_tensor_alloc(8ull * DS4_N_OUT_GROUP * DS4_N_LORA_O * sizeof(float));
+        ds4_gpu_tensor *attn_out =
+            ds4_gpu_tensor_alloc(8ull * DS4_N_EMBD * sizeof(float));
+        ds4_gpu_tensor *ffn_in =
+            ds4_gpu_tensor_alloc(8ull * DS4_N_EMBD * sizeof(float));
+        ds4_gpu_tensor *shared_gate =
+            ds4_gpu_tensor_alloc(8ull * DS4_N_FF_EXP * sizeof(float));
+        ds4_gpu_tensor *shared_up =
+            ds4_gpu_tensor_alloc(8ull * DS4_N_FF_EXP * sizeof(float));
+        ds4_gpu_tensor *shared_mid =
+            ds4_gpu_tensor_alloc(8ull * DS4_N_FF_EXP * sizeof(float));
+        ds4_gpu_tensor *shared_out =
+            ds4_gpu_tensor_alloc(8ull * DS4_N_EMBD * sizeof(float));
+        if (!output_norm || !logits || !q_a_kv_in || !q_a_out ||
+            !kv_raw_out || !q_b_in || !q_b_out || !attn_low_in ||
+            !attn_out || !ffn_in || !shared_gate || !shared_up ||
+            !shared_mid || !shared_out) {
+            ds4_gpu_tensor_free(output_norm);
+            ds4_gpu_tensor_free(logits);
+            ds4_gpu_tensor_free(q_a_kv_in);
+            ds4_gpu_tensor_free(q_a_out);
+            ds4_gpu_tensor_free(kv_raw_out);
+            ds4_gpu_tensor_free(q_b_in);
+            ds4_gpu_tensor_free(q_b_out);
+            ds4_gpu_tensor_free(attn_low_in);
+            ds4_gpu_tensor_free(attn_out);
+            ds4_gpu_tensor_free(ffn_in);
+            ds4_gpu_tensor_free(shared_gate);
+            ds4_gpu_tensor_free(shared_up);
+            ds4_gpu_tensor_free(shared_mid);
+            ds4_gpu_tensor_free(shared_out);
+            if (errlen) snprintf(err, errlen, "failed to allocate decode batch workspace");
+            return 1;
+        }
+        ds4_gpu_tensor_free(work->output_norm);
+        ds4_gpu_tensor_free(work->logits);
+        ds4_gpu_tensor_free(work->q_a_kv_in);
+        ds4_gpu_tensor_free(work->q_a_out);
+        ds4_gpu_tensor_free(work->kv_raw_out);
+        ds4_gpu_tensor_free(work->q_b_in);
+        ds4_gpu_tensor_free(work->q_b_out);
+        ds4_gpu_tensor_free(work->attn_low_in);
+        ds4_gpu_tensor_free(work->attn_out);
+        ds4_gpu_tensor_free(work->ffn_in);
+        ds4_gpu_tensor_free(work->shared_gate);
+        ds4_gpu_tensor_free(work->shared_up);
+        ds4_gpu_tensor_free(work->shared_mid);
+        ds4_gpu_tensor_free(work->shared_out);
+        work->output_norm = output_norm;
+        work->logits = logits;
+        work->q_a_kv_in = q_a_kv_in;
+        work->q_a_out = q_a_out;
+        work->kv_raw_out = kv_raw_out;
+        work->q_b_in = q_b_in;
+        work->q_b_out = q_b_out;
+        work->attn_low_in = attn_low_in;
+        work->attn_out = attn_out;
+        work->ffn_in = ffn_in;
+        work->shared_gate = shared_gate;
+        work->shared_up = shared_up;
+        work->shared_mid = shared_mid;
+        work->shared_out = shared_out;
+        work->cap = 8;
+    }
+
+    ds4_gpu_graph *graphs[8];
+    uint32_t positions[8];
+    for (uint32_t i = 0; i < n_sessions; i++) {
+        graphs[i] = &sessions[i]->graph;
+        positions[i] = (uint32_t)sessions[i]->checkpoint.len;
+    }
+    if (!metal_graph_eval_batch_to_output_norm(work, graphs, &e->model,
+                                                &e->weights, tokens, positions,
+                                                n_sessions)) {
+        for (uint32_t i = 0; i < n_sessions; i++) ds4_session_invalidate(sessions[i]);
+        if (errlen) snprintf(err, errlen, "Metal layer-major decode batch failed");
+        return 1;
+    }
+
+    const uint64_t norm_row_bytes = (uint64_t)DS4_N_EMBD * sizeof(float);
+    const uint64_t logits_row_bytes = (uint64_t)DS4_N_VOCAB * sizeof(float);
+    bool ok = ds4_gpu_begin_commands() != 0;
+    for (uint32_t i = 0; ok && i < n_sessions; i++) {
+        ok = ds4_gpu_tensor_copy(work->output_norm,
+                                 (uint64_t)i * norm_row_bytes,
+                                 sessions[i]->graph.output_norm,
+                                 0,
+                                 norm_row_bytes) != 0;
+    }
+    if (ok) {
+        ok = ds4_gpu_matmul_q8_0_decode_batch_tensor(work->logits,
+                                                     e->model.map,
+                                                     e->model.size,
+                                                     e->weights.output->abs_offset,
+                                                     DS4_N_EMBD,
+                                                     DS4_N_VOCAB,
+                                                     work->output_norm,
+                                                     n_sessions) != 0;
+    }
+    if (ok) ok = ds4_gpu_end_commands() != 0;
+    else (void)ds4_gpu_synchronize();
+    for (uint32_t i = 0; ok && i < n_sessions; i++) {
+        ok = ds4_gpu_tensor_read(work->logits,
+                                 (uint64_t)i * logits_row_bytes,
+                                 sessions[i]->logits,
+                                 logits_row_bytes) != 0;
+    }
+    if (!ok) {
+        for (uint32_t i = 0; i < n_sessions; i++) ds4_session_invalidate(sessions[i]);
+        if (errlen) snprintf(err, errlen, "Metal decode batch output projection failed");
+        return 1;
+    }
+
+    for (uint32_t i = 0; i < n_sessions; i++) {
+        token_vec_push(&sessions[i]->checkpoint, tokens[i]);
+        sessions[i]->checkpoint_valid = true;
+        sessions[i]->mtp_draft_valid = false;
+    }
+    return 0;
+#endif
 }
 
 /* Speculative decode state machine:

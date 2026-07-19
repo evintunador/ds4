@@ -135,7 +135,11 @@ void kernel_mul_mv_q8_0_f32_impl(
 
     device const block_q8_0 * ax[NR0];
     FOR_UNROLL (short row = 0; row < NR0; ++row) {
-        const uint64_t offset0 = (r0 + row)*args.nb01 + (i12/args.r2)*args.nb02 + (i13/args.r3)*args.nb03;
+        /* The final NR0 tile may be partial.  Invalid lanes still participate
+         * in barriers/reductions, so point them at row zero instead of reading
+         * one logical row past the mapped weight tensor. */
+        const int safe_row = r0 + row < args.ne01 ? r0 + row : 0;
+        const uint64_t offset0 = safe_row*args.nb01 + (i12/args.r2)*args.nb02 + (i13/args.r3)*args.nb03;
 
         ax[row] = (device const block_q8_0 *) ((device char *) src0 + offset0);
     }
@@ -188,6 +192,226 @@ kernel void kernel_mul_mv_q8_0_f32(
         ushort tiisg[[thread_index_in_simdgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
     kernel_mul_mv_q8_0_f32_impl<N_R0_Q8_0, constant ds4_metal_args_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
+}
+
+// Continuous-decode Q8_0 matrix-vector multiply for 2..8 independent lanes.
+// Keep each lane's block traversal, scalar dot accumulation, simd_sum, and
+// cross-simdgroup reduction identical to kernel_mul_mv_q8_0_f32.  The only
+// shared work is loading the quantized weight block before walking the lanes.
+template<short NR0>
+void kernel_mul_mv_q8_0_f32_decode_batch_impl(
+        constant ds4_metal_args_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    const short NSG = FC_mul_mv_nsg;
+    constexpr short NW = N_SIMDWIDTH;
+    constexpr short NQ = 8;
+    constexpr short MAX_LANES = 8;
+
+    const int nb = args.ne00/QK8_0;
+    const int r0 = tgpig.x*NR0;
+    const short ix = tiisg/(NW/NQ);
+    const short il = tiisg%(NW/NQ);
+    const int ib0 = sgitg*NQ + ix;
+
+    device const block_q8_0 * ax[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        const int safe_row = r0 + row < args.ne01 ? r0 + row : 0;
+        const uint64_t offset0 = safe_row*args.nb01;
+        ax[row] = (device const block_q8_0 *) (src0 + offset0);
+    }
+
+    float sumf[MAX_LANES][NR0];
+    for (short lane = 0; lane < args.ne11; ++lane) {
+        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+            sumf[lane][row] = 0.0f;
+        }
+    }
+
+    for (int ib = ib0; ib < nb; ib += NSG*NQ) {
+        int8_t qv[NR0][NQ];
+        float d[NR0];
+        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+            device const int8_t * qs = ax[row][ib].qs + il*NQ;
+            FOR_UNROLL (short i = 0; i < NQ; ++i) {
+                qv[row][i] = qs[i];
+            }
+            d[row] = ax[row][ib].d;
+        }
+
+        for (short lane = 0; lane < args.ne11; ++lane) {
+            device const float * y =
+                (device const float *) (src1 + (uint64_t)lane*args.nb11) +
+                ib*QK8_0 + il*NQ;
+            float yl[NQ];
+            FOR_UNROLL (short i = 0; i < NQ; ++i) {
+                yl[i] = y[i];
+            }
+            FOR_UNROLL (short row = 0; row < NR0; ++row) {
+                float sumq = 0.0f;
+                FOR_UNROLL (short i = 0; i < NQ; ++i) {
+                    sumq += qv[row][i] * yl[i];
+                }
+                sumf[lane][row] += sumq*d[row];
+            }
+        }
+    }
+
+    for (short lane = 0; lane < args.ne11; ++lane) {
+        device float * dst_f32 =
+            (device float *) dst + (uint64_t)lane*args.ne0;
+        threadgroup char * lane_shmem =
+            shmem + (uint64_t)lane*NR0*NW*sizeof(float);
+        helper_mv_reduce_and_write<NR0>(dst_f32, sumf[lane], r0,
+                                        args.ne01, tiisg, sgitg, lane_shmem);
+    }
+}
+
+[[host_name("kernel_mul_mv_q8_0_f32_decode_batch")]]
+kernel void kernel_mul_mv_q8_0_f32_decode_batch(
+        constant ds4_metal_args_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    kernel_mul_mv_q8_0_f32_decode_batch_impl<N_R0_Q8_0>(
+        args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
+}
+
+// Continuous-decode shared gate/up for 2..8 independent lanes.  Load each
+// matrix's quantized block once, then preserve the singleton block traversal,
+// scalar accumulation, simd_sum, cross-simdgroup reduction, clamp, and SILU
+// order independently for every lane.
+[[host_name("kernel_dsv4_shared_gate_up_swiglu_q8_0_decode_batch")]]
+kernel void kernel_dsv4_shared_gate_up_swiglu_q8_0_decode_batch(
+        constant ds4_metal_args_mul_mv & args,
+        device const char * src0_gate,
+        device const char * src0_up,
+        device const char * src1,
+        device       char * dst_mid,
+        constant     float &clamp_value,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const short NSG = FC_mul_mv_nsg;
+    constexpr short NW = N_SIMDWIDTH;
+    constexpr short NQ = 8;
+    constexpr short NR0 = N_R0_Q8_0;
+    constexpr short MAX_LANES = 8;
+
+    const int nb = args.ne00 / QK8_0;
+    const int r0 = tgpig.x * NR0;
+    const short ix = tiisg / (NW / NQ);
+    const short il = tiisg % (NW / NQ);
+    const int ib0 = sgitg * NQ + ix;
+
+    device const block_q8_0 *ag[NR0];
+    device const block_q8_0 *au[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        const int safe_row = r0 + row < args.ne01 ? r0 + row : 0;
+        const uint64_t offset0 = (uint64_t)safe_row * args.nb01;
+        ag[row] = (device const block_q8_0 *)(src0_gate + offset0);
+        au[row] = (device const block_q8_0 *)(src0_up + offset0);
+    }
+
+    float sumg[MAX_LANES][NR0];
+    float sumu[MAX_LANES][NR0];
+    for (short lane = 0; lane < args.ne11; ++lane) {
+        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+            sumg[lane][row] = 0.0f;
+            sumu[lane][row] = 0.0f;
+        }
+    }
+
+    for (int ib = ib0; ib < nb; ib += NSG * NQ) {
+        int8_t qg[NR0][NQ];
+        int8_t qu[NR0][NQ];
+        float dg[NR0];
+        float du[NR0];
+        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+            device const int8_t *qgb = ag[row][ib].qs + il * NQ;
+            device const int8_t *qub = au[row][ib].qs + il * NQ;
+            FOR_UNROLL (short i = 0; i < NQ; ++i) {
+                qg[row][i] = qgb[i];
+                qu[row][i] = qub[i];
+            }
+            dg[row] = ag[row][ib].d;
+            du[row] = au[row][ib].d;
+        }
+
+        for (short lane = 0; lane < args.ne11; ++lane) {
+            device const float *y =
+                (device const float *)(src1 + (uint64_t)lane * args.nb11) +
+                ib * QK8_0 + il * NQ;
+            float yl[NQ];
+            FOR_UNROLL (short i = 0; i < NQ; ++i) {
+                yl[i] = y[i];
+            }
+            FOR_UNROLL (short row = 0; row < NR0; ++row) {
+                float sg = 0.0f;
+                float su = 0.0f;
+                FOR_UNROLL (short i = 0; i < NQ; ++i) {
+                    sg += qg[row][i] * yl[i];
+                    su += qu[row][i] * yl[i];
+                }
+                sumg[lane][row] += sg * dg[row];
+                sumu[lane][row] += su * du[row];
+            }
+        }
+    }
+
+    threadgroup float *shmem_f32 = (threadgroup float *)shmem;
+    for (short lane = 0; lane < args.ne11; ++lane) {
+        threadgroup float *lane_shmem =
+            shmem_f32 + (uint64_t)lane * 2u * NR0 * NW;
+        threadgroup float *sh_gate[NR0];
+        threadgroup float *sh_up[NR0];
+        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+            sh_gate[row] = lane_shmem + NW * row;
+            sh_up[row] = lane_shmem + NW * (NR0 + row);
+            if (sgitg == 0) {
+                sh_gate[row][tiisg] = 0.0f;
+                sh_up[row][tiisg] = 0.0f;
+            }
+            sumg[lane][row] = simd_sum(sumg[lane][row]);
+            sumu[lane][row] = simd_sum(sumu[lane][row]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+            if (tiisg == 0) {
+                sh_gate[row][sgitg] = sumg[lane][row];
+                sh_up[row][sgitg] = sumu[lane][row];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        device float *mid_f32 = (device float *)dst_mid +
+            (uint64_t)lane * args.ne0;
+        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+            const float gate = simd_sum(sh_gate[row][tiisg]);
+            const float up = simd_sum(sh_up[row][tiisg]);
+            if (tiisg == 0 && sgitg == 0 && r0 + row < args.ne01) {
+                float g = gate;
+                float u = up;
+                if (clamp_value > 1.0e-6f) {
+                    g = min(g, clamp_value);
+                    u = clamp(u, -clamp_value, clamp_value);
+                }
+                const float silu = g / (1.0f + exp(-g));
+                mid_f32[r0 + row] = silu * u;
+            }
+        }
+    }
 }
 
 // Decode shared-expert gate/up projections followed by SwiGLU:

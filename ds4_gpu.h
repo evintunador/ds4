@@ -231,6 +231,19 @@ int ds4_gpu_matmul_q8_0_tensor(
         const ds4_gpu_tensor *x,
         uint64_t                n_tok);
 
+/* Exact decode microbatch Q8_0 projection.  Unlike the prompt-oriented small
+ * matrix path, this preserves the B=1 matvec accumulation and reduction order
+ * independently for every lane while sharing each weight-block load. */
+int ds4_gpu_matmul_q8_0_decode_batch_tensor(
+        ds4_gpu_tensor       *out,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                weight_offset,
+        uint64_t                in_dim,
+        uint64_t                out_dim,
+        const ds4_gpu_tensor *x,
+        uint32_t                n_lanes);
+
 /* Optional fused GPU operations.
  *
  * These are acceleration hooks, not required backend primitives.  A backend
@@ -273,6 +286,21 @@ int ds4_gpu_shared_gate_up_swiglu_q8_0_tensor(
         uint64_t                in_dim,
         uint64_t                out_dim,
         const ds4_gpu_tensor *x,
+        float                   clamp);
+
+/* Exact continuous-decode microbatch shared expert.  Both Q8_0 matrices share
+ * their weight-block loads across 2..8 lanes while each lane retains the B=1
+ * accumulation/reduction and clamp/SILU order. */
+int ds4_gpu_shared_gate_up_swiglu_q8_0_decode_batch_tensor(
+        ds4_gpu_tensor       *mid,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                gate_offset,
+        uint64_t                up_offset,
+        uint64_t                in_dim,
+        uint64_t                out_dim,
+        const ds4_gpu_tensor *x,
+        uint32_t                n_lanes,
         float                   clamp);
 
 int ds4_gpu_matmul_f16_tensor(

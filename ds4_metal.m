@@ -12972,6 +12972,92 @@ int ds4_gpu_matmul_q8_0_tensor(
     return ok;
 }
 
+int ds4_gpu_matmul_q8_0_decode_batch_tensor(
+        ds4_gpu_tensor       *out,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                weight_offset,
+        uint64_t                in_dim,
+        uint64_t                out_dim,
+        const ds4_gpu_tensor *x,
+        uint32_t                n_lanes) {
+    if (!g_initialized && !ds4_gpu_init()) return 0;
+    if (!out || !x || !model_map || n_lanes < 2 || n_lanes > 8 ||
+        in_dim == 0 || out_dim == 0 || (in_dim & 31u) != 0 ||
+        in_dim > INT32_MAX || out_dim > INT32_MAX) {
+        return 0;
+    }
+
+    @autoreleasepool {
+        if (in_dim > UINT64_MAX / n_lanes / sizeof(float) ||
+            out_dim > UINT64_MAX / n_lanes / sizeof(float)) {
+            return 0;
+        }
+        const uint64_t x_bytes = (uint64_t)n_lanes * in_dim * sizeof(float);
+        const uint64_t out_bytes = (uint64_t)n_lanes * out_dim * sizeof(float);
+        id<MTLBuffer> xbuf = ds4_gpu_tensor_buffer(x);
+        id<MTLBuffer> outbuf = ds4_gpu_tensor_buffer(out);
+        if (!xbuf || !outbuf || ds4_gpu_tensor_bytes(x) < x_bytes ||
+            ds4_gpu_tensor_bytes(out) < out_bytes) {
+            fprintf(stderr, "ds4: Metal exact Q8_0 decode batch received undersized activation buffers\n");
+            return 0;
+        }
+
+        const uint64_t blocks = in_dim / 32u;
+        const uint64_t row_bytes = blocks * 34u;
+        if (out_dim != 0 && row_bytes > UINT64_MAX / out_dim) return 0;
+        const uint64_t weight_bytes = out_dim * row_bytes;
+        if (weight_offset > model_size || weight_bytes > model_size - weight_offset) {
+            fprintf(stderr, "ds4: Metal exact Q8_0 decode batch range is outside the mapped model\n");
+            return 0;
+        }
+
+        uint64_t inner_offset = 0;
+        id<MTLBuffer> wbuf = ds4_gpu_wrap_model_range(model_map, model_size,
+                                                       weight_offset, weight_bytes,
+                                                       &inner_offset);
+        if (!wbuf) return 0;
+
+        ds4_gpu_q8_0_matvec_args args = ds4_gpu_make_q8_0_mv_args(in_dim, out_dim);
+        args.ne11 = (int32_t)n_lanes;
+        args.ne1 = (int32_t)n_lanes;
+        args.nb12 = in_dim * n_lanes * sizeof(float);
+        args.nb13 = args.nb12;
+
+        ds4_gpu_mv_dispatch mv_dispatch = ds4_gpu_make_q8_0_mv_dispatch();
+        if (out_dim > 65536u) mv_dispatch.nsg = 8;
+        args.nr0 = mv_dispatch.nr0;
+        id<MTLComputePipelineState> pipeline =
+            ds4_gpu_get_mul_mv_pipeline("kernel_mul_mv_q8_0_f32_decode_batch",
+                                          mv_dispatch.nsg);
+        if (!pipeline) return 0;
+
+        int owned = 0;
+        id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
+        if (!cb) return 0;
+        id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
+        [enc setComputePipelineState:pipeline];
+        [enc setBytes:&args length:sizeof(args) atIndex:0];
+        [enc setBuffer:wbuf offset:(NSUInteger)inner_offset atIndex:1];
+        [enc setBuffer:xbuf offset:ds4_gpu_tensor_offset(x) atIndex:2];
+        [enc setBuffer:outbuf offset:ds4_gpu_tensor_offset(out) atIndex:3];
+        [enc setThreadgroupMemoryLength:mv_dispatch.smem * n_lanes atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake(
+                                      ((NSUInteger)out_dim + (NSUInteger)mv_dispatch.nr0 - 1u) /
+                                          (NSUInteger)mv_dispatch.nr0,
+                                      1,
+                                      1)
+             threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)mv_dispatch.nsg, 1)];
+        ds4_gpu_end_compute_encoder(cb, enc);
+
+        if (!ds4_gpu_finish_command_buffer(cb, owned,
+                                            "exact Q8_0 decode batch matvec")) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 int ds4_gpu_matmul_q8_0_pair_tensor(
         ds4_gpu_tensor       *out0,
         ds4_gpu_tensor       *out1,
@@ -13092,6 +13178,121 @@ int ds4_gpu_shared_gate_up_swiglu_q8_0_tensor(
         }
     }
 
+    return 1;
+}
+
+int ds4_gpu_shared_gate_up_swiglu_q8_0_decode_batch_tensor(
+        ds4_gpu_tensor       *mid,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                gate_offset,
+        uint64_t                up_offset,
+        uint64_t                in_dim,
+        uint64_t                out_dim,
+        const ds4_gpu_tensor *x,
+        uint32_t                n_lanes,
+        float                   clamp) {
+    if (!g_initialized && !ds4_gpu_init()) return 0;
+    if (!mid || !x || !model_map || n_lanes < 2 || n_lanes > 8 ||
+        in_dim == 0 || out_dim == 0 || (in_dim & 31u) != 0 ||
+        in_dim > INT32_MAX || out_dim > INT32_MAX ||
+        !isfinite(clamp) || clamp < 0.0f) {
+        return 0;
+    }
+
+    @autoreleasepool {
+        if (in_dim > UINT64_MAX / n_lanes / sizeof(float) ||
+            out_dim > UINT64_MAX / n_lanes / sizeof(float)) {
+            return 0;
+        }
+        const uint64_t x_bytes = (uint64_t)n_lanes * in_dim * sizeof(float);
+        const uint64_t mid_bytes = (uint64_t)n_lanes * out_dim * sizeof(float);
+        id<MTLBuffer> xbuf = ds4_gpu_tensor_buffer(x);
+        id<MTLBuffer> midbuf = ds4_gpu_tensor_buffer(mid);
+        if (!xbuf || !midbuf || ds4_gpu_tensor_bytes(x) < x_bytes ||
+            ds4_gpu_tensor_bytes(mid) < mid_bytes) {
+            fprintf(stderr, "ds4: Metal exact shared gate/up decode batch received undersized activation buffers\n");
+            return 0;
+        }
+
+        const uint64_t blocks = in_dim / 32u;
+        if (blocks > UINT64_MAX / 34u) return 0;
+        const uint64_t row_bytes = blocks * 34u;
+        if (row_bytes > UINT64_MAX / out_dim) return 0;
+        const uint64_t weight_bytes = out_dim * row_bytes;
+        if (gate_offset > model_size || weight_bytes > model_size - gate_offset ||
+            up_offset > model_size || weight_bytes > model_size - up_offset) {
+            fprintf(stderr, "ds4: Metal exact shared gate/up decode batch weights are outside the mapped model\n");
+            return 0;
+        }
+
+        uint64_t gate_inner = 0;
+        uint64_t up_inner = 0;
+        id<MTLBuffer> gate_wbuf = ds4_gpu_wrap_model_range(
+                model_map, model_size, gate_offset, weight_bytes, &gate_inner);
+        id<MTLBuffer> up_wbuf = ds4_gpu_wrap_model_range(
+                model_map, model_size, up_offset, weight_bytes, &up_inner);
+        if (!gate_wbuf || !up_wbuf) return 0;
+
+        ds4_gpu_q8_0_matvec_args args =
+            ds4_gpu_make_q8_0_mv_args(in_dim, out_dim);
+        args.ne11 = (int32_t)n_lanes;
+        args.ne1 = (int32_t)n_lanes;
+        args.nb12 = in_dim * n_lanes * sizeof(float);
+        args.nb13 = args.nb12;
+
+        ds4_gpu_mv_dispatch mv_dispatch = ds4_gpu_make_q8_0_mv_dispatch();
+        args.nr0 = mv_dispatch.nr0;
+        id<MTLComputePipelineState> pipeline = ds4_gpu_get_mul_mv_pipeline(
+                "kernel_dsv4_shared_gate_up_swiglu_q8_0_decode_batch",
+                mv_dispatch.nsg);
+        if (!pipeline) return 0;
+
+        const NSUInteger threads = 32u * (NSUInteger)mv_dispatch.nsg;
+        if (threads > pipeline.maxTotalThreadsPerThreadgroup) {
+            fprintf(stderr, "ds4: Metal exact shared gate/up decode batch requires %lu threads but pipeline supports %lu\n",
+                    (unsigned long)threads,
+                    (unsigned long)pipeline.maxTotalThreadsPerThreadgroup);
+            return 0;
+        }
+        if (mv_dispatch.smem > NSUIntegerMax / 2u / n_lanes) return 0;
+        const NSUInteger shared_bytes =
+            2u * mv_dispatch.smem * (NSUInteger)n_lanes;
+        const NSUInteger max_shared = [g_device maxThreadgroupMemoryLength];
+        if (max_shared != 0 && shared_bytes > max_shared) {
+            fprintf(stderr, "ds4: Metal exact shared gate/up decode batch requires %lu bytes of threadgroup memory but device supports %lu\n",
+                    (unsigned long)shared_bytes,
+                    (unsigned long)max_shared);
+            return 0;
+        }
+
+        int owned = 0;
+        id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
+        if (!cb) return 0;
+        id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
+        [enc setComputePipelineState:pipeline];
+        [enc setBytes:&args length:sizeof(args) atIndex:0];
+        [enc setBuffer:gate_wbuf offset:(NSUInteger)gate_inner atIndex:1];
+        [enc setBuffer:up_wbuf offset:(NSUInteger)up_inner atIndex:2];
+        [enc setBuffer:xbuf offset:ds4_gpu_tensor_offset(x) atIndex:3];
+        [enc setBuffer:midbuf offset:ds4_gpu_tensor_offset(mid) atIndex:4];
+        [enc setBytes:&clamp length:sizeof(clamp) atIndex:5];
+        [enc setThreadgroupMemoryLength:shared_bytes atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake(
+                                      ((NSUInteger)out_dim +
+                                       (NSUInteger)mv_dispatch.nr0 - 1u) /
+                                          (NSUInteger)mv_dispatch.nr0,
+                                      1, 1)
+             threadsPerThreadgroup:MTLSizeMake(32,
+                                               (NSUInteger)mv_dispatch.nsg,
+                                               1)];
+        ds4_gpu_end_compute_encoder(cb, enc);
+
+        if (!ds4_gpu_finish_command_buffer(
+                    cb, owned, "exact shared gate/up SwiGLU decode batch")) {
+            return 0;
+        }
+    }
     return 1;
 }
 

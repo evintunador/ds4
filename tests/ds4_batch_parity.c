@@ -36,7 +36,9 @@
  *
  * Fixtures are rendered-chat text files listed in a manifest (see
  * tests/batch-fixtures/); they are tokenized and prefilled here on the CPU
- * reference path.  --save-state/--state skips prefill on iteration.
+ * reference path.  --state checkpoints each lane independently after its
+ * prefill completes, so an interrupted long-context run resumes at the next
+ * lane.  Complete legacy BPS1 state files remain readable.
  *
  * Build: make ds4_batch_parity   (CPU-only; includes ds4.c directly so the
  * static kernels are visible.)
@@ -45,7 +47,11 @@
 #include "../ds4.c"
 #include "ds4_batch_testlib.inc"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #define BP_MAX_LANES 16
 
@@ -236,11 +242,18 @@ static void bp_prefill_lane(bp_snapshot *snap) {
             snap->name, snap->tokens.len, now_sec() - t0);
 }
 
-#define BP_STATE_MAGIC UINT32_C(0x42505331) /* "BPS1" */
+#define BP_STATE_MAGIC UINT32_C(0x42505331)      /* "BPS1" legacy monolith */
+#define BP_LANE_STATE_MAGIC UINT32_C(0x42504c32) /* "BPL2" per-lane */
 
 static void bp_write_u32(FILE *fp, uint32_t v) { fwrite(&v, sizeof(v), 1, fp); }
+static void bp_write_u64(FILE *fp, uint64_t v) { fwrite(&v, sizeof(v), 1, fp); }
 static uint32_t bp_read_u32(FILE *fp) {
     uint32_t v = 0;
+    if (fread(&v, sizeof(v), 1, fp) != 1) bp_die("state file truncated");
+    return v;
+}
+static uint64_t bp_read_u64(FILE *fp) {
+    uint64_t v = 0;
     if (fread(&v, sizeof(v), 1, fp) != 1) bp_die("state file truncated");
     return v;
 }
@@ -249,44 +262,81 @@ static void bp_read_f32s(FILE *fp, float *v, uint64_t n) {
     if (fread(v, sizeof(float), n, fp) != n) bp_die("state file truncated");
 }
 
-static void bp_state_save(const char *path) {
-    FILE *fp = fopen(path, "wb");
-    if (!fp) bp_die("cannot write state %s", path);
-    bp_write_u32(fp, BP_STATE_MAGIC);
-    bp_write_u32(fp, (uint32_t)bp_arg.ctx);
-    bp_write_u32(fp, bp_n_lanes);
-    bp_write_u32(fp, (uint32_t)DS4_N_VOCAB);
-    for (uint32_t l = 0; l < bp_n_lanes; l++) {
-        bp_snapshot *snap = &bp_snap[l];
-        bp_write_u32(fp, (uint32_t)snap->tokens.len);
-        fwrite(snap->tokens.v, sizeof(int), (size_t)snap->tokens.len, fp);
-        bp_write_u32(fp, snap->pos0);
-        bp_write_f32s(fp, snap->logits0, DS4_N_VOCAB);
-        for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
-            const ds4_layer_cache *lc = &snap->cache.layer[il];
-            uint64_t attn_state_n, index_state_n;
-            bt_layer_cache_state_sizes(lc, &attn_state_n, &index_state_n);
-            bp_write_u32(fp, lc->n_raw);
-            bp_write_f32s(fp, lc->raw_kv, (uint64_t)lc->cap_raw * DS4_N_HEAD_DIM);
-            if (lc->compress_ratio != 0) {
-                bp_write_u32(fp, lc->n_comp);
-                bp_write_f32s(fp, lc->attn_comp_kv, (uint64_t)lc->comp_cap * DS4_N_HEAD_DIM);
-                bp_write_f32s(fp, lc->attn_state_kv, attn_state_n);
-                bp_write_f32s(fp, lc->attn_state_score, attn_state_n);
-                if (lc->compress_ratio == 4) {
-                    bp_write_u32(fp, lc->n_index_comp);
-                    bp_write_f32s(fp, lc->index_comp_kv, (uint64_t)lc->comp_cap * DS4_N_INDEXER_HEAD_DIM);
-                    bp_write_f32s(fp, lc->index_state_kv, index_state_n);
-                    bp_write_f32s(fp, lc->index_state_score, index_state_n);
-                }
+static void bp_state_write_snapshot(FILE *fp, const bp_snapshot *snap) {
+    bp_write_u32(fp, (uint32_t)snap->tokens.len);
+    fwrite(snap->tokens.v, sizeof(int), (size_t)snap->tokens.len, fp);
+    bp_write_u32(fp, snap->pos0);
+    bp_write_f32s(fp, snap->logits0, DS4_N_VOCAB);
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        const ds4_layer_cache *lc = &snap->cache.layer[il];
+        uint64_t attn_state_n, index_state_n;
+        bt_layer_cache_state_sizes(lc, &attn_state_n, &index_state_n);
+        bp_write_u32(fp, lc->n_raw);
+        bp_write_f32s(fp, lc->raw_kv, (uint64_t)lc->cap_raw * DS4_N_HEAD_DIM);
+        if (lc->compress_ratio != 0) {
+            bp_write_u32(fp, lc->n_comp);
+            bp_write_f32s(fp, lc->attn_comp_kv, (uint64_t)lc->comp_cap * DS4_N_HEAD_DIM);
+            bp_write_f32s(fp, lc->attn_state_kv, attn_state_n);
+            bp_write_f32s(fp, lc->attn_state_score, attn_state_n);
+            if (lc->compress_ratio == 4) {
+                bp_write_u32(fp, lc->n_index_comp);
+                bp_write_f32s(fp, lc->index_comp_kv, (uint64_t)lc->comp_cap * DS4_N_INDEXER_HEAD_DIM);
+                bp_write_f32s(fp, lc->index_state_kv, index_state_n);
+                bp_write_f32s(fp, lc->index_state_score, index_state_n);
             }
         }
     }
-    fclose(fp);
-    fprintf(stderr, "saved prefilled lane state to %s\n", path);
 }
 
-static bool bp_state_load(const char *path) {
+/* Read a snapshot.  When fixture_tokens is true, snap already contains the
+ * freshly tokenized fixture; reject a stale sidecar before allocating its KV
+ * cache.  Legacy monoliths instead restore their saved token stream. */
+static bool bp_state_read_snapshot(FILE *fp, bp_snapshot *snap, bool fixture_tokens) {
+    const uint32_t tok_len = bp_read_u32(fp);
+    if (tok_len > (uint32_t)bp_arg.ctx) bp_die("state token count %u exceeds ctx %d", tok_len, bp_arg.ctx);
+    if (fixture_tokens && tok_len != (uint32_t)snap->tokens.len) return false;
+    if (!fixture_tokens) memset(&snap->tokens, 0, sizeof(snap->tokens));
+    for (uint32_t i = 0; i < tok_len; i++) {
+        int t = 0;
+        if (fread(&t, sizeof(t), 1, fp) != 1) bp_die("state file truncated");
+        if (t < 0 || (uint32_t)t >= (uint32_t)DS4_N_VOCAB) bp_die("state contains invalid token %d", t);
+        if (fixture_tokens) {
+            if (t != snap->tokens.v[i]) return false;
+        } else {
+            ds4_tokens_push(&snap->tokens, t);
+        }
+    }
+    snap->pos0 = bp_read_u32(fp);
+    if (snap->pos0 != tok_len) bp_die("state position %u != token count %u", snap->pos0, tok_len);
+    snap->logits0 = xmalloc((size_t)DS4_N_VOCAB * sizeof(float));
+    bp_read_f32s(fp, snap->logits0, DS4_N_VOCAB);
+    kv_cache_init(&snap->cache, (uint32_t)bp_arg.ctx, 0);
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        ds4_layer_cache *lc = &snap->cache.layer[il];
+        uint64_t attn_state_n, index_state_n;
+        bt_layer_cache_state_sizes(lc, &attn_state_n, &index_state_n);
+        lc->n_raw = bp_read_u32(fp);
+        if (lc->n_raw > lc->cap_raw || lc->n_raw > snap->pos0) bp_die("state has invalid raw row count");
+        bp_read_f32s(fp, lc->raw_kv, (uint64_t)lc->cap_raw * DS4_N_HEAD_DIM);
+        if (lc->compress_ratio != 0) {
+            lc->n_comp = bp_read_u32(fp);
+            if (lc->n_comp > lc->comp_cap) bp_die("state has invalid compressed row count");
+            bp_read_f32s(fp, lc->attn_comp_kv, (uint64_t)lc->comp_cap * DS4_N_HEAD_DIM);
+            bp_read_f32s(fp, lc->attn_state_kv, attn_state_n);
+            bp_read_f32s(fp, lc->attn_state_score, attn_state_n);
+            if (lc->compress_ratio == 4) {
+                lc->n_index_comp = bp_read_u32(fp);
+                if (lc->n_index_comp > lc->comp_cap) bp_die("state has invalid indexer row count");
+                bp_read_f32s(fp, lc->index_comp_kv, (uint64_t)lc->comp_cap * DS4_N_INDEXER_HEAD_DIM);
+                bp_read_f32s(fp, lc->index_state_kv, index_state_n);
+                bp_read_f32s(fp, lc->index_state_score, index_state_n);
+            }
+        }
+    }
+    return true;
+}
+
+static bool bp_state_load_legacy(const char *path) {
     FILE *fp = fopen(path, "rb");
     if (!fp) return false;
     uint32_t magic = 0;
@@ -299,45 +349,138 @@ static bool bp_state_load(const char *path) {
     const uint32_t n_vocab = bp_read_u32(fp);
     if (ctx != (uint32_t)bp_arg.ctx) bp_die("state ctx %u != --ctx %d (re-run --save-state)", ctx, bp_arg.ctx);
     if (n_vocab != (uint32_t)DS4_N_VOCAB) bp_die("state vocab mismatch");
-    if (n_lanes > BP_MAX_LANES) bp_die("state lane count %u too large", n_lanes);
-    bp_n_lanes = n_lanes <= (uint32_t)bp_arg.lanes_cap ? n_lanes : (uint32_t)bp_arg.lanes_cap;
-    for (uint32_t l = 0; l < n_lanes; l++) {
+    if (n_lanes == 0 || n_lanes > BP_MAX_LANES) bp_die("state lane count %u invalid", n_lanes);
+    if (n_lanes < bp_n_lanes) {
+        bp_die("legacy state has %u lanes but current fixtures request %u (re-run --save-state)",
+               n_lanes, bp_n_lanes);
+    }
+    for (uint32_t l = 0; l < bp_n_lanes; l++) {
         bp_snapshot *snap = &bp_snap[l];
-        const uint32_t tok_len = bp_read_u32(fp);
-        memset(&snap->tokens, 0, sizeof(snap->tokens));
-        for (uint32_t i = 0; i < tok_len; i++) {
-            int t = 0;
-            if (fread(&t, sizeof(t), 1, fp) != 1) bp_die("state file truncated");
-            ds4_tokens_push(&snap->tokens, t);
-        }
-        snap->pos0 = bp_read_u32(fp);
-        snap->logits0 = xmalloc((size_t)DS4_N_VOCAB * sizeof(float));
-        bp_read_f32s(fp, snap->logits0, DS4_N_VOCAB);
-        snprintf(snap->name, sizeof(snap->name), "state-lane-%u", l);
-        kv_cache_init(&snap->cache, ctx, 0);
-        for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
-            ds4_layer_cache *lc = &snap->cache.layer[il];
-            uint64_t attn_state_n, index_state_n;
-            bt_layer_cache_state_sizes(lc, &attn_state_n, &index_state_n);
-            lc->n_raw = bp_read_u32(fp);
-            bp_read_f32s(fp, lc->raw_kv, (uint64_t)lc->cap_raw * DS4_N_HEAD_DIM);
-            if (lc->compress_ratio != 0) {
-                lc->n_comp = bp_read_u32(fp);
-                bp_read_f32s(fp, lc->attn_comp_kv, (uint64_t)lc->comp_cap * DS4_N_HEAD_DIM);
-                bp_read_f32s(fp, lc->attn_state_kv, attn_state_n);
-                bp_read_f32s(fp, lc->attn_state_score, attn_state_n);
-                if (lc->compress_ratio == 4) {
-                    lc->n_index_comp = bp_read_u32(fp);
-                    bp_read_f32s(fp, lc->index_comp_kv, (uint64_t)lc->comp_cap * DS4_N_INDEXER_HEAD_DIM);
-                    bp_read_f32s(fp, lc->index_state_kv, index_state_n);
-                    bp_read_f32s(fp, lc->index_state_score, index_state_n);
-                }
-            }
+        if (!bp_state_read_snapshot(fp, snap, true)) {
+            bp_die("legacy state lane %u does not match the current fixture tokens (re-run --save-state)", l);
         }
     }
     fclose(fp);
-    fprintf(stderr, "loaded prefilled lane state from %s (%u lanes)\n", path, bp_n_lanes);
+    fprintf(stderr, "loaded legacy prefilled state from %s (%u lanes; BPS1 has no model identity)\n",
+            path, bp_n_lanes);
     return true;
+}
+
+static void bp_lane_state_path(char *out, size_t cap, const char *base, uint32_t lane) {
+    const int n = snprintf(out, cap, "%s.lanes/lane-%03u.bps", base, lane);
+    if (n < 0 || (size_t)n >= cap) bp_die("state path is too long");
+}
+
+static void bp_lane_state_dir(char *out, size_t cap, const char *base) {
+    const int n = snprintf(out, cap, "%s.lanes", base);
+    if (n < 0 || (size_t)n >= cap) bp_die("state path is too long");
+}
+
+typedef struct {
+    uint64_t dev, ino, size, mtime, mtime_nsec;
+} bp_model_id;
+
+static bp_model_id bp_model_identity(void) {
+    struct stat st;
+    if (fstat(bp_engine->model.fd, &st) != 0) {
+        bp_die("cannot stat opened model %s: %s", bp_arg.model_path, strerror(errno));
+    }
+    return (bp_model_id){
+        .dev = (uint64_t)st.st_dev,
+        .ino = (uint64_t)st.st_ino,
+        .size = (uint64_t)st.st_size,
+        .mtime = (uint64_t)st.st_mtime,
+#ifdef __APPLE__
+        .mtime_nsec = (uint64_t)st.st_mtimespec.tv_nsec,
+#else
+        .mtime_nsec = 0,
+#endif
+    };
+}
+
+static bool bp_lane_state_load(const char *base, uint32_t lane) {
+    char path[1200];
+    bp_lane_state_path(path, sizeof(path), base, lane);
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return false;
+    const uint32_t magic = bp_read_u32(fp);
+    const uint32_t ctx = bp_read_u32(fp);
+    const uint32_t n_vocab = bp_read_u32(fp);
+    const uint32_t n_layer = bp_read_u32(fp);
+    const uint32_t saved_lane = bp_read_u32(fp);
+    const uint32_t model_variant = bp_read_u32(fp);
+    const bp_model_id saved_model = {
+        .dev = bp_read_u64(fp),
+        .ino = bp_read_u64(fp),
+        .size = bp_read_u64(fp),
+        .mtime = bp_read_u64(fp),
+        .mtime_nsec = bp_read_u64(fp),
+    };
+    const bp_model_id model = bp_model_identity();
+    if (magic != BP_LANE_STATE_MAGIC || ctx != (uint32_t)bp_arg.ctx ||
+        n_vocab != (uint32_t)DS4_N_VOCAB || n_layer != (uint32_t)DS4_N_LAYER ||
+        saved_lane != lane || model_variant != (uint32_t)DS4_MODEL_VARIANT ||
+        memcmp(&saved_model, &model, sizeof(model)) != 0) {
+        fclose(fp);
+        fprintf(stderr, "  stale lane checkpoint %s (header mismatch); rebuilding\n", path);
+        return false;
+    }
+    if (!bp_state_read_snapshot(fp, &bp_snap[lane], true)) {
+        fclose(fp);
+        fprintf(stderr, "  stale lane checkpoint %s (fixture changed); rebuilding\n", path);
+        return false;
+    }
+    fclose(fp);
+    fprintf(stderr, "  loaded checkpoint lane %u: %s\n", lane, path);
+    return true;
+}
+
+static void bp_lane_state_save(const char *base, uint32_t lane) {
+    char dir[1100], path[1200], tmp[1240];
+    bp_lane_state_dir(dir, sizeof(dir), base);
+    if (mkdir(dir, 0755) != 0 && errno != EEXIST) bp_die("cannot create state dir %s: %s", dir, strerror(errno));
+    bp_lane_state_path(path, sizeof(path), base, lane);
+    const int tmp_n = snprintf(tmp, sizeof(tmp), "%s.tmp.XXXXXX", path);
+    if (tmp_n < 0 || (size_t)tmp_n >= sizeof(tmp)) bp_die("state path is too long");
+    const int fd = mkstemp(tmp);
+    if (fd < 0) bp_die("cannot create state beside %s: %s", path, strerror(errno));
+    FILE *fp = fdopen(fd, "wb");
+    if (!fp) {
+        const int saved_errno = errno;
+        close(fd);
+        unlink(tmp);
+        bp_die("cannot open state %s: %s", tmp, strerror(saved_errno));
+    }
+    bp_write_u32(fp, BP_LANE_STATE_MAGIC);
+    bp_write_u32(fp, (uint32_t)bp_arg.ctx);
+    bp_write_u32(fp, (uint32_t)DS4_N_VOCAB);
+    bp_write_u32(fp, (uint32_t)DS4_N_LAYER);
+    bp_write_u32(fp, lane);
+    bp_write_u32(fp, (uint32_t)DS4_MODEL_VARIANT);
+    const bp_model_id model = bp_model_identity();
+    bp_write_u64(fp, model.dev);
+    bp_write_u64(fp, model.ino);
+    bp_write_u64(fp, model.size);
+    bp_write_u64(fp, model.mtime);
+    bp_write_u64(fp, model.mtime_nsec);
+    bp_state_write_snapshot(fp, &bp_snap[lane]);
+    bool failed = ferror(fp) != 0 || fflush(fp) != 0;
+    if (!failed && fsync(fileno(fp)) != 0) failed = true;
+    if (fclose(fp) != 0) failed = true;
+    if (failed) {
+        bp_die("cannot finish state %s: %s", tmp, strerror(errno));
+    }
+    if (rename(tmp, path) != 0) bp_die("cannot publish state %s: %s", path, strerror(errno));
+    const int dirfd = open(dir, O_RDONLY);
+    const int dir_sync_rc = dirfd >= 0 ? fsync(dirfd) : -1;
+    const int dir_sync_errno = errno;
+    if (dirfd < 0 || (dir_sync_rc != 0 && dir_sync_errno != EINVAL && dir_sync_errno != ENOTSUP)) {
+        const int saved_errno = dir_sync_errno;
+        if (dirfd >= 0) close(dirfd);
+        bp_die("cannot sync state dir %s: %s", dir, strerror(saved_errno));
+    }
+    close(dirfd);
+    fprintf(stderr, "  saved checkpoint lane %u: %s\n", lane, path);
 }
 
 /* ------------------------------------------------- solo references */
@@ -850,8 +993,9 @@ static void bp_usage(void) {
         "usage: ds4_batch_parity [options]\n"
         "  --model PATH       gguf path (default: $DS4_TEST_MODEL or ds4flash.gguf)\n"
         "  --fixtures DIR     fixture dir with manifest.txt (default tests/batch-fixtures/lanes)\n"
-        "  --state FILE       prefilled lane state; loaded if present, else written after prefill\n"
-        "  --save-state       force re-prefill and overwrite --state FILE\n"
+        "  --state FILE       prefilled state base; each lane resumes from FILE.lanes/\n"
+        "                     (complete legacy BPS1 FILE remains readable)\n"
+        "  --save-state       force re-prefill and atomically overwrite lane checkpoints\n"
         "  --lanes N          cap fixture lanes (default %d)\n"
         "  --steps N          decode steps per run (default 4)\n"
         "  --bmax N           max batch size; every B=1..N is tested (default 8)\n"
@@ -932,18 +1076,30 @@ int main(int argc, char **argv) {
         bp_die("engine open failed for %s", bp_arg.model_path);
     }
 
+    bp_n_lanes = bp_load_manifest();
     bool have_state = false;
     if (bp_arg.state_path && !bp_arg.save_state) {
-        have_state = bp_state_load(bp_arg.state_path);
+        /* Once any sharded run has started, its independently resumable lanes
+         * are authoritative.  A leftover BPS1 base must not shadow refreshed
+         * shards after --save-state or a fixture change. */
+        char lane_dir[1100];
+        struct stat lane_st;
+        bp_lane_state_dir(lane_dir, sizeof(lane_dir), bp_arg.state_path);
+        const bool have_lane_dir = stat(lane_dir, &lane_st) == 0 && S_ISDIR(lane_st.st_mode);
+        if (!have_lane_dir) have_state = bp_state_load_legacy(bp_arg.state_path);
     }
     if (!have_state) {
-        bp_n_lanes = bp_load_manifest();
-        fprintf(stderr, "prefilling %u lanes (ctx %d, <=%d prompt tokens each)...\n",
+        fprintf(stderr, "loading/prefilling %u lanes (ctx %d, <=%d prompt tokens each)...\n",
                 bp_n_lanes, bp_arg.ctx, bp_arg.max_prompt);
-        for (uint32_t l = 0; l < bp_n_lanes; l++) bp_prefill_lane(&bp_snap[l]);
-        /* A given --state is written back whenever we had to prefill, so the
-         * first run seeds the cache and --save-state just forces a refresh. */
-        if (bp_arg.state_path) bp_state_save(bp_arg.state_path);
+        for (uint32_t l = 0; l < bp_n_lanes; l++) {
+            const bool loaded = bp_arg.state_path && !bp_arg.save_state &&
+                                bp_lane_state_load(bp_arg.state_path, l);
+            if (loaded) continue;
+            bp_prefill_lane(&bp_snap[l]);
+            /* Publish immediately: a stop during the next multi-hour lane
+             * preserves every completed lane and leaves only a .tmp file. */
+            if (bp_arg.state_path) bp_lane_state_save(bp_arg.state_path, l);
+        }
     }
     if ((uint32_t)bp_arg.bmax > bp_n_lanes) bp_arg.bmax = (int)bp_n_lanes;
 

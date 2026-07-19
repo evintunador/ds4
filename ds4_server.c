@@ -7736,6 +7736,7 @@ typedef struct {
     visible_live_state thinking_live;
     int continued_last_store_tokens;
     uint64_t last_used;
+    bool reserved;
 } session_slot;
 
 struct server {
@@ -9464,6 +9465,217 @@ static thinking_state thinking_state_from_prompt(const request *r) {
     return st;
 }
 
+/* Mutable generation state owned by one admitted lane.  The worker advances
+ * each lane by one token/speculative chunk; none of the state that must
+ * survive a batch boundary lives on the scheduler's stack. */
+typedef struct {
+    buf text;
+    size_t plain_stream_pos;
+    size_t stop_scan_from;
+    const char *finish;
+    int completion;
+    int max_tokens;
+    int room;
+    bool saw_tool_start;
+    bool saw_tool_end;
+    bool saw_orphan_tool_end;
+    size_t tool_scan_from;
+    int next_tool_progress;
+    int next_decode_log;
+    double decode_t0;
+    double last_decode_log_t;
+    int last_decode_log_completion;
+    thinking_state thinking;
+    bool thinking_gates_tool_markers;
+    bool tool_scan_waiting_for_think_close;
+    size_t think_recovery_scan_from;
+    bool think_tool_recovery_enabled;
+    dsml_decode_tracker dsml_tracker;
+
+    bool structured_stream;
+    anthropic_stream anthropic_live;
+    openai_stream openai_live;
+    responses_stream responses_live;
+    bool openai_live_chat;
+    bool responses_live_chat;
+
+    bool dsml_recovery_attempted;
+    uint64_t rng;
+    int toks[17];
+    int ntok;
+    int pending_token;
+    char err[160];
+
+    ds4_tokens effective_prompt;
+    bool responses_protocol;
+    int prompt_tokens;
+    double request_t0;
+    uint64_t trace_id;
+    char ctx_span[48];
+    char req_flags[64];
+    char response_id[96];
+    long responses_created_at;
+} generation_decode_state;
+
+typedef enum {
+    GENERATION_DECODE_ACTIVE = 0,
+    GENERATION_DECODE_FINISHED,
+    GENERATION_DECODE_ERROR,
+} generation_decode_result;
+
+/* A lane owns its reserved session slot and decode state from ADMIT through
+ * final response signalling. */
+typedef enum {
+    GENERATION_LANE_ADMIT = 0,
+    GENERATION_LANE_PREPARE,
+    GENERATION_LANE_READY,
+    GENERATION_LANE_FINALIZE,
+    GENERATION_LANE_SIGNAL,
+    GENERATION_LANE_DONE,
+} generation_lane_phase;
+
+typedef struct {
+    job *request_job;
+    session_slot *slot;
+    generation_lane_phase phase;
+    generation_decode_state decode;
+    bool cleanup_done;
+} generation_lane;
+
+static void generation_decode_state_init(
+        generation_decode_state *d, server *s, job *j) {
+    d->structured_stream = request_uses_structured_stream(&j->req);
+    d->openai_live_chat = request_uses_openai_live_stream(&j->req);
+    d->responses_live_chat = request_uses_responses_live_stream(&j->req);
+    d->rng = j->req.seed ? j->req.seed :
+        (((uint64_t)time(NULL) << 32) ^
+         ((uint64_t)s->seq << 1) ^ (uint64_t)(uintptr_t)j);
+}
+
+/* Reset only the state that the old decode_again label redeclared.  RNG,
+ * protocol stream cursors and the one-shot recovery guard deliberately
+ * survive, matching the prior label scope exactly. */
+static void generation_decode_state_reset_attempt(
+        generation_decode_state *d, server *s, job *j) {
+    buf_free(&d->text);
+    d->plain_stream_pos = 0;
+    d->stop_scan_from = 0;
+    d->finish = "length";
+    d->completion = 0;
+    d->ntok = 0;
+    d->max_tokens = j->req.max_tokens;
+    d->room = ds4_session_ctx(s->cur->session) -
+              ds4_session_pos(s->cur->session);
+    if (d->max_tokens < 0) d->max_tokens = 0;
+    if (d->max_tokens > d->room) d->max_tokens = d->room;
+    d->saw_tool_start = false;
+    d->saw_tool_end = false;
+    d->saw_orphan_tool_end = false;
+    d->tool_scan_from = 0;
+    d->next_tool_progress = 128;
+    d->next_decode_log = 50;
+    d->decode_t0 = now_sec();
+    d->last_decode_log_t = d->decode_t0;
+    d->last_decode_log_completion = 0;
+    d->thinking = thinking_state_from_prompt(&j->req);
+    d->thinking_gates_tool_markers =
+        ds4_think_mode_enabled(j->req.think_mode);
+    d->tool_scan_waiting_for_think_close =
+        d->thinking_gates_tool_markers && d->thinking.inside;
+    d->think_recovery_scan_from = 0;
+    d->think_tool_recovery_enabled =
+        getenv("DS4_SERVER_DISABLE_THINK_TOOL_RECOVERY") == NULL;
+    dsml_decode_tracker_init(&d->dsml_tracker);
+}
+
+static void generation_decode_state_free(generation_decode_state *d) {
+    anthropic_stream_free(&d->anthropic_live);
+    openai_stream_free(&d->openai_live);
+    responses_stream_free(&d->responses_live);
+    buf_free(&d->text);
+    ds4_tokens_free(&d->effective_prompt);
+}
+
+/* Sample the token pending at the next model-evaluation boundary.  Evaluation
+ * is deliberately separate so the worker can gather independent lanes. */
+static generation_decode_result generation_lane_sample_pending(
+        server *s, job *j, generation_decode_state *d) {
+    const dsml_decode_state dsml_state =
+        j->req.kind == REQ_CHAT && j->req.has_tools ?
+            d->dsml_tracker.decode : DSML_DECODE_OUTSIDE;
+    const bool in_tool_call = dsml_decode_state_is_tool(dsml_state);
+    if (!(j->req.kind == REQ_CHAT && j->req.has_tools &&
+          (d->saw_tool_start || in_tool_call))) {
+        kv_cache_maybe_store_continued(s);
+    }
+
+    float temperature = j->req.temperature;
+    int top_k = j->req.top_k;
+    float top_p = j->req.top_p;
+    float min_p = j->req.min_p;
+    if (ds4_think_mode_enabled(j->req.think_mode)) {
+        temperature = DS4_DEFAULT_TEMPERATURE;
+        top_k = 0;
+        top_p = DS4_DEFAULT_TOP_P;
+        min_p = DS4_DEFAULT_MIN_P;
+    }
+    if (in_tool_call && !dsml_decode_state_uses_payload_sampling(dsml_state)) {
+        temperature = 0.0f;
+    }
+
+    const int token = ds4_session_sample(s->cur->session, temperature,
+                                         top_k, top_p, min_p, &d->rng);
+    if (token == ds4_token_eos(s->engine)) {
+        d->finish = "stop";
+        d->ntok = 0;
+        return GENERATION_DECODE_FINISHED;
+    }
+
+    d->pending_token = token;
+    return GENERATION_DECODE_ACTIVE;
+}
+
+static generation_decode_result generation_lane_eval_pending_single(
+        server *s, job *j, generation_decode_state *d) {
+    const int token = d->pending_token;
+    float temperature = j->req.temperature;
+    if (ds4_think_mode_enabled(j->req.think_mode)) {
+        temperature = DS4_DEFAULT_TEMPERATURE;
+    }
+    const dsml_decode_state dsml_state =
+        j->req.kind == REQ_CHAT && j->req.has_tools ?
+            d->dsml_tracker.decode : DSML_DECODE_OUTSIDE;
+    if (dsml_decode_state_is_tool(dsml_state) &&
+        !dsml_decode_state_uses_payload_sampling(dsml_state)) {
+        temperature = 0.0f;
+    }
+
+    if (temperature <= 0.0f &&
+        ds4_engine_mtp_draft_tokens(s->engine) > 1 &&
+        getenv("DS4_MTP_SPEC_DISABLE") == NULL)
+    {
+        d->ntok = ds4_session_eval_speculative_argmax(
+            s->cur->session, token, d->max_tokens - d->completion,
+            ds4_token_eos(s->engine), d->toks,
+            (int)(sizeof(d->toks) / sizeof(d->toks[0])),
+            d->err, sizeof(d->err));
+        if (d->ntok < 0) {
+            d->finish = "error";
+            return GENERATION_DECODE_ERROR;
+        }
+    } else {
+        if (ds4_session_eval(s->cur->session, token,
+                             d->err, sizeof(d->err)) != 0) {
+            d->finish = "error";
+            d->ntok = 0;
+            return GENERATION_DECODE_ERROR;
+        }
+        d->toks[0] = token;
+        d->ntok = 1;
+    }
+    return GENERATION_DECODE_ACTIVE;
+}
+
 /* Live recovery for a tool call started inside an unclosed <think> block.
  *
  * The model sometimes opens a DSML stanza without closing its thinking first.
@@ -10051,13 +10263,14 @@ static void server_bind_slot(server *s, session_slot *slot) {
  * timeline instead of taking a free slot; a branched/edited conversation
  * instead lands on a free or LRU slot and restores its own disk snapshot. */
 static session_slot *server_pick_slot(server *s, const job *j) {
-    if (s->nslots == 1) return &s->slots[0];
+    if (s->nslots == 1) return s->slots[0].reserved ? NULL : &s->slots[0];
 
     const request *req = &j->req;
     session_slot *evidence = NULL;
     pthread_mutex_lock(&s->tool_mu);
     for (int i = 0; i < s->nslots && !evidence; i++) {
         session_slot *sl = &s->slots[i];
+        if (sl->reserved) continue;
         for (int k = 0; k < req->responses_live_call_ids.len && !evidence; k++) {
             if (sl->responses_live.valid &&
                 id_list_contains(&sl->responses_live.call_ids,
@@ -10078,7 +10291,7 @@ static session_slot *server_pick_slot(server *s, const job *j) {
     int best_pos = 0;
     for (int i = 0; i < s->nslots; i++) {
         session_slot *sl = &s->slots[i];
-        if (!sl->session) continue;
+        if (sl->reserved || !sl->session) continue;
         const int pos = ds4_session_pos(sl->session);
         if (pos <= 0 || j->req.prompt.len < pos) continue;
         if (ds4_session_common_prefix(sl->session, &j->req.prompt) != pos)
@@ -10096,7 +10309,7 @@ static session_slot *server_pick_slot(server *s, const job *j) {
         pthread_mutex_lock(&s->tool_mu);
         for (int i = 0; i < s->nslots; i++) {
             session_slot *sl = &s->slots[i];
-            if (!sl->session) continue;
+            if (sl->reserved || !sl->session) continue;
             const int pos = ds4_session_pos(sl->session);
             const visible_live_state *th = &sl->thinking_live;
             if (th->valid && th->live_tokens == pos && th->visible_text &&
@@ -10125,11 +10338,12 @@ static session_slot *server_pick_slot(server *s, const job *j) {
      * as good as a free slot; take it before allocating another graph. */
     for (int i = 0; i < s->nslots; i++) {
         session_slot *sl = &s->slots[i];
-        if (sl->session && ds4_session_pos(sl->session) == 0) return sl;
+        if (!sl->reserved && sl->session && ds4_session_pos(sl->session) == 0)
+            return sl;
     }
 
     for (int i = 0; i < s->nslots; i++) {
-        if (s->slots[i].session) continue;
+        if (s->slots[i].reserved || s->slots[i].session) continue;
         if (ds4_session_create(&s->slots[i].session, s->engine,
                                s->ctx_size) == 0)
         {
@@ -10147,10 +10361,10 @@ static session_slot *server_pick_slot(server *s, const job *j) {
     session_slot *lru = NULL;
     for (int i = 0; i < s->nslots; i++) {
         session_slot *sl = &s->slots[i];
-        if (!sl->session) continue;
+        if (sl->reserved || !sl->session) continue;
         if (!lru || sl->last_used < lru->last_used) lru = sl;
     }
-    return lru ? lru : &s->slots[0];
+    return lru;
 }
 
 /* Execute one request on the worker-owned session.
@@ -10165,18 +10379,57 @@ static session_slot *server_pick_slot(server *s, const job *j) {
  * shorter than the full prompt, we prefill to that boundary, store it, and
  * immediately continue to the real prompt.  The live graph therefore always
  * moves forward. */
-static void generate_job(server *s, job *j) {
-    char err[160];
+/* Prepare the admitted lane synchronously through cache selection and prefill.
+ * Decode consumption and finalization resume from the state retained below. */
+static bool generation_lane_prepare(server *s, generation_lane *lane) {
+    job *j = lane->request_job;
+    generation_decode_state *decode = &lane->decode;
+#define err decode->err
+#define structured_stream decode->structured_stream
+#define anthropic_live decode->anthropic_live
+#define openai_live decode->openai_live
+#define responses_live decode->responses_live
+#define openai_live_chat decode->openai_live_chat
+#define responses_live_chat decode->responses_live_chat
+#define dsml_recovery_attempted decode->dsml_recovery_attempted
+#define rng decode->rng
+#define text decode->text
+#define plain_stream_pos decode->plain_stream_pos
+#define stop_scan_from decode->stop_scan_from
+#define finish decode->finish
+#define completion decode->completion
+#define max_tokens decode->max_tokens
+#define room decode->room
+#define saw_tool_start decode->saw_tool_start
+#define saw_tool_end decode->saw_tool_end
+#define saw_orphan_tool_end decode->saw_orphan_tool_end
+#define tool_scan_from decode->tool_scan_from
+#define next_tool_progress decode->next_tool_progress
+#define next_decode_log decode->next_decode_log
+#define decode_t0 decode->decode_t0
+#define last_decode_log_t decode->last_decode_log_t
+#define last_decode_log_completion decode->last_decode_log_completion
+#define thinking decode->thinking
+#define thinking_gates_tool_markers decode->thinking_gates_tool_markers
+#define tool_scan_waiting_for_think_close decode->tool_scan_waiting_for_think_close
+#define think_recovery_scan_from decode->think_recovery_scan_from
+#define think_tool_recovery_enabled decode->think_tool_recovery_enabled
+#define dsml_tracker decode->dsml_tracker
+#define effective_prompt decode->effective_prompt
+#define trace_id decode->trace_id
+#define ctx_span decode->ctx_span
+#define req_flags decode->req_flags
+#define id decode->response_id
+#define responses_created_at decode->responses_created_at
     err[0] = '\0';
-    server_bind_slot(s, server_pick_slot(s, j));
     const int old_pos = ds4_session_pos(s->cur->session);
     const int common = ds4_session_common_prefix(s->cur->session, &j->req.prompt);
     trace_cache_diag cache_diag = {0};
     trace_cache_capture(&cache_diag, ds4_session_tokens(s->cur->session),
                         &j->req.prompt, old_pos, common);
-    ds4_tokens effective_prompt = {0};
     const ds4_tokens *prompt_for_sync = &j->req.prompt;
-    const bool responses_protocol = j->req.api == API_RESPONSES;
+    decode->responses_protocol = j->req.api == API_RESPONSES;
+    const bool responses_protocol = decode->responses_protocol;
     bool responses_live_continuation = false;
     bool anthropic_live_continuation = false;
     bool thinking_live_continuation = false;
@@ -10230,14 +10483,14 @@ static void generate_job(server *s, job *j) {
         ds4_tokens_free(&effective_prompt);
         http_error(j->fd, s->enable_cors, 409,
                    "Responses continuation state is not available; retry by replaying the full input history");
-        return;
+        return false;
     } else if (cached == 0 && j->req.api == API_ANTHROPIC &&
                j->req.anthropic_requires_live_tool_state)
     {
         ds4_tokens_free(&effective_prompt);
         http_error(j->fd, s->enable_cors, 409,
                    "Anthropic continuation state is not available; retry by replaying the full messages history");
-        return;
+        return false;
     } else if (cached == 0) {
         cached = common == old_pos && j->req.prompt.len >= old_pos ? common : 0;
         cache_source = cached > 0 ? "memory-token" : "none";
@@ -10298,17 +10551,18 @@ static void generate_job(server *s, job *j) {
         responses_protocol &&
         j->req.responses_requires_live_reasoning &&
         !responses_reasoning_state_preserved;
-    const int prompt_tokens = prompt_for_sync->len;
+    decode->prompt_tokens = prompt_for_sync->len;
+    const int prompt_tokens = decode->prompt_tokens;
     /* OpenAI usage details: the reusable prefix is a cache read, while the
      * effective prompt suffix evaluated by ds4_session_sync() is written into
      * the live KV cache and can be reused by the next request. */
     j->req.cache_read_tokens = cached;
     j->req.cache_write_tokens = prompt_tokens > cached ? prompt_tokens - cached : 0;
 
-    const double t0 = now_sec();
-    uint64_t trace_id = trace_begin(s, j, cached, prompt_tokens, &cache_diag,
-                                    cache_source, disk_cached, disk_cache_path);
-    char ctx_span[48];
+    decode->request_t0 = now_sec();
+    const double t0 = decode->request_t0;
+    trace_id = trace_begin(s, j, cached, prompt_tokens, &cache_diag,
+                           cache_source, disk_cached, disk_cache_path);
     request_ctx_span(ctx_span, sizeof(ctx_span), cached, prompt_tokens);
     server_prefill_progress progress = {
         .srv = s,
@@ -10323,7 +10577,6 @@ static void generate_job(server *s, job *j) {
         .enable_cors = s->enable_cors,
     };
     snprintf(progress.ctx, sizeof(progress.ctx), "%s", ctx_span);
-    char req_flags[64];
     log_flags(req_flags, sizeof(req_flags), responses_protocol,
               j->req.has_tools, false, false, false);
     if (responses_live_continuation) {
@@ -10413,7 +10666,7 @@ static void generate_job(server *s, job *j) {
             free(disk_cache_path);
             trace_event(s, trace_id, "prefill failed: %s", err);
             send_prefill_failure_response(s, j, &progress, ctx_span, req_flags, err);
-            return;
+            return false;
         }
         if (kv_cache_store_live_prefix(s, prompt_for_sync, cold_store_len, "cold")) {
             kv_cache_note_store(&s->kv, cold_store_len);
@@ -10436,7 +10689,7 @@ static void generate_job(server *s, job *j) {
         free(disk_cache_path);
         trace_event(s, trace_id, "prefill failed: %s", err);
         send_prefill_failure_response(s, j, &progress, ctx_span, req_flags, err);
-        return;
+        return false;
     }
     free(disk_cache_path);
     /* Once a non-live request wins, old protocol live bindings are stale. Keep
@@ -10463,18 +10716,12 @@ static void generate_job(server *s, job *j) {
                                                   cold_store_len);
         }
     }
-    char id[96];
     snprintf(id, sizeof(id), "%s-%llu",
              j->req.kind == REQ_CHAT ? "chatcmpl" : "cmpl",
              (unsigned long long)++s->seq);
 
-    bool structured_stream = request_uses_structured_stream(&j->req);
-    anthropic_stream anthropic_live = {0};
-    openai_stream openai_live = {0};
-    responses_stream responses_live = {0};
-    const bool openai_live_chat = request_uses_openai_live_stream(&j->req);
-    const bool responses_live_chat = request_uses_responses_live_stream(&j->req);
-    long responses_created_at = (long)time(NULL);
+    generation_decode_state_init(decode, s, j);
+    responses_created_at = (long)time(NULL);
     if (j->req.stream) {
         if (progress.stream_failed) {
             server_log(DS4_LOG_GENERATION,
@@ -10484,7 +10731,7 @@ static void generate_job(server *s, job *j) {
                        req_flags[0] ? " " : "",
                        req_flags);
             ds4_tokens_free(&effective_prompt);
-            return;
+            return false;
         }
         /* The prefill progress callback may have already sent the SSE headers
          * to keep the connection alive during a long prefill. Only emit them
@@ -10497,7 +10744,7 @@ static void generate_job(server *s, job *j) {
                        req_flags[0] ? " " : "",
                        req_flags);
             ds4_tokens_free(&effective_prompt);
-            return;
+            return false;
         }
         progress.headers_sent = true;
         if (j->req.api == API_ANTHROPIC &&
@@ -10505,13 +10752,13 @@ static void generate_job(server *s, job *j) {
                                       prompt_tokens, &anthropic_live)) {
             server_log(DS4_LOG_GENERATION, "ds4-server: chat ctx=%s anthropic stream start failed", ctx_span);
             ds4_tokens_free(&effective_prompt);
-            return;
+            return false;
         }
         if (j->req.api == API_OPENAI && j->req.kind == REQ_CHAT &&
             !sse_chunk(j->fd, &j->req, id, NULL, NULL)) {
             server_log(DS4_LOG_GENERATION, "ds4-server: chat ctx=%s openai role chunk failed", ctx_span);
             ds4_tokens_free(&effective_prompt);
-            return;
+            return false;
         }
         if (openai_live_chat) openai_stream_start(&j->req, &openai_live);
         if (responses_live_chat) {
@@ -10525,102 +10772,25 @@ static void generate_job(server *s, job *j) {
                            req_flags);
                 responses_stream_free(&responses_live);
                 ds4_tokens_free(&effective_prompt);
-                return;
+                return false;
             }
         }
     }
 
-    bool dsml_recovery_attempted = false;
-    uint64_t rng = j->req.seed ? j->req.seed :
-        (((uint64_t)time(NULL) << 32) ^ ((uint64_t)s->seq << 1) ^ (uint64_t)(uintptr_t)j);
-decode_again:
-    ;
-    buf text = {0};
-    size_t plain_stream_pos = 0;
-    size_t stop_scan_from = 0;
-    const char *finish = "length";
-    int completion = 0;
-    int max_tokens = j->req.max_tokens;
-    int room = ds4_session_ctx(s->cur->session) - ds4_session_pos(s->cur->session);
-    bool saw_tool_start = false;
-    bool saw_tool_end = false;
-    bool saw_orphan_tool_end = false;
-    size_t tool_scan_from = 0;
-    int next_tool_progress = 128;
-    int next_decode_log = 50;
-    if (max_tokens < 0) max_tokens = 0;
-    if (max_tokens > room) max_tokens = room;
+    generation_decode_state_reset_attempt(decode, s, j);
     trace_event(s, trace_id, "prefill done; decode_max=%d ctx_room=%d", max_tokens, room);
-    const double decode_t0 = now_sec();
-    double last_decode_log_t = decode_t0;
-    int last_decode_log_completion = 0;
-    thinking_state thinking = thinking_state_from_prompt(&j->req);
-    const bool thinking_gates_tool_markers = ds4_think_mode_enabled(j->req.think_mode);
-    bool tool_scan_waiting_for_think_close =
-        thinking_gates_tool_markers && thinking.inside;
-    size_t think_recovery_scan_from = 0;
-    const bool think_tool_recovery_enabled =
-        getenv("DS4_SERVER_DISABLE_THINK_TOOL_RECOVERY") == NULL;
-    dsml_decode_tracker dsml_tracker;
-    dsml_decode_tracker_init(&dsml_tracker);
+    return true;
+}
 
-    while (!g_stop_requested && completion < max_tokens &&
-           ds4_session_pos(s->cur->session) < ds4_session_ctx(s->cur->session)) {
-        dsml_decode_state dsml_state = j->req.kind == REQ_CHAT && j->req.has_tools ?
-            dsml_tracker.decode : DSML_DECODE_OUTSIDE;
-        const bool in_tool_call = dsml_decode_state_is_tool(dsml_state);
-        if (!(j->req.kind == REQ_CHAT && j->req.has_tools && (saw_tool_start || in_tool_call))) {
-            kv_cache_maybe_store_continued(s);
-        }
-        float temperature = j->req.temperature;
-        int top_k = j->req.top_k;
-        float top_p = j->req.top_p;
-        float min_p = j->req.min_p;
-        if (ds4_think_mode_enabled(j->req.think_mode)) {
-            temperature = DS4_DEFAULT_TEMPERATURE;
-            top_k = 0;
-            top_p = DS4_DEFAULT_TOP_P;
-            min_p = DS4_DEFAULT_MIN_P;
-        }
-        if (in_tool_call && !dsml_decode_state_uses_payload_sampling(dsml_state)) {
-            temperature = 0.0f;
-        }
-        int token = ds4_session_sample(s->cur->session, temperature, top_k, top_p, min_p, &rng);
-        if (token == ds4_token_eos(s->engine)) {
-            finish = "stop";
-            break;
-        }
-
-        int toks[17];
-        int ntok = 0;
-        if (temperature <= 0.0f &&
-            ds4_engine_mtp_draft_tokens(s->engine) > 1 &&
-            getenv("DS4_MTP_SPEC_DISABLE") == NULL)
-        {
-            ntok = ds4_session_eval_speculative_argmax(s->cur->session,
-                                                       token,
-                                                       max_tokens - completion,
-                                                       ds4_token_eos(s->engine),
-                                                       toks,
-                                                       (int)(sizeof(toks) / sizeof(toks[0])),
-                                                       err,
-                                                       sizeof(err));
-            if (ntok < 0) {
-                finish = "error";
-                break;
-            }
-        } else {
-            if (ds4_session_eval(s->cur->session, token, err, sizeof(err)) != 0) {
-                finish = "error";
-                break;
-            }
-            toks[0] = token;
-            ntok = 1;
-        }
-
-        bool stop_decode = false;
-        for (int ti = 0; ti < ntok && completion < max_tokens; ti++) {
-            token = toks[ti];
+static bool generation_lane_consume_evaluated(
+        server *s, generation_lane *lane) {
+    job *j = lane->request_job;
+    generation_decode_state *decode = &lane->decode;
+    const bool responses_protocol = decode->responses_protocol;
+    const int prompt_tokens = decode->prompt_tokens;
+    bool stop_decode = false;
+        for (int ti = 0; ti < decode->ntok && completion < max_tokens; ti++) {
+            int token = decode->toks[ti];
             if (token == ds4_token_eos(s->engine)) {
                 finish = "stop";
                 stop_decode = true;
@@ -10805,8 +10975,20 @@ decode_again:
                 break;
             }
         }
-        if (stop_decode) break;
-    }
+    if (stop_decode) return false;
+    return !g_stop_requested && completion < max_tokens &&
+           ds4_session_pos(s->cur->session) < ds4_session_ctx(s->cur->session);
+}
+
+/* Finish one lane after decode stops.  Returns false only when the existing
+ * bounded, lane-local DSML recovery has prepared another decode attempt. */
+static bool generation_lane_finalize_response(
+        server *s, generation_lane *lane) {
+    job *j = lane->request_job;
+    generation_decode_state *decode = &lane->decode;
+    const bool responses_protocol = decode->responses_protocol;
+    const int prompt_tokens = decode->prompt_tokens;
+    const double t0 = decode->request_t0;
 
     if (g_stop_requested && strcmp(finish, "error") != 0) {
         finish = "error";
@@ -10876,7 +11058,11 @@ decode_again:
                                 recovery_tokens);
                     buf_free(&repaired);
                     buf_free(&text);
-                    goto decode_again;
+                    generation_decode_state_reset_attempt(decode, s, j);
+                    trace_event(s, trace_id,
+                                "prefill done; decode_max=%d ctx_room=%d",
+                                max_tokens, room);
+                    return false;
                 }
                 finish = "error";
                 snprintf(err, sizeof(err), "invalid tool call recovery failed: %s",
@@ -10961,7 +11147,11 @@ decode_again:
                     free(parsed_reasoning);
                     tool_calls_free(&parsed_calls);
                     buf_free(&text);
-                    goto decode_again;
+                    generation_decode_state_reset_attempt(decode, s, j);
+                    trace_event(s, trace_id,
+                                "prefill done; decode_max=%d ctx_room=%d",
+                                max_tokens, room);
+                    return false;
                 }
                 final_finish = "error";
                 snprintf(err, sizeof(err), "invalid tool call recovery failed: %s",
@@ -11207,11 +11397,45 @@ decode_again:
     free(parsed_content);
     free(parsed_reasoning);
     tool_calls_free(&parsed_calls);
-    anthropic_stream_free(&anthropic_live);
-    openai_stream_free(&openai_live);
-    responses_stream_free(&responses_live);
-    buf_free(&text);
-    ds4_tokens_free(&effective_prompt);
+    generation_decode_state_free(decode);
+#undef err
+#undef structured_stream
+#undef anthropic_live
+#undef openai_live
+#undef responses_live
+#undef openai_live_chat
+#undef responses_live_chat
+#undef dsml_recovery_attempted
+#undef rng
+#undef text
+#undef plain_stream_pos
+#undef stop_scan_from
+#undef finish
+#undef completion
+#undef max_tokens
+#undef room
+#undef saw_tool_start
+#undef saw_tool_end
+#undef saw_orphan_tool_end
+#undef tool_scan_from
+#undef next_tool_progress
+#undef next_decode_log
+#undef decode_t0
+#undef last_decode_log_t
+#undef last_decode_log_completion
+#undef thinking
+#undef thinking_gates_tool_markers
+#undef tool_scan_waiting_for_think_close
+#undef think_recovery_scan_from
+#undef think_tool_recovery_enabled
+#undef dsml_tracker
+#undef effective_prompt
+#undef trace_id
+#undef ctx_span
+#undef req_flags
+#undef id
+#undef responses_created_at
+    return true;
 }
 
 static bool enqueue(server *s, job *j) {
@@ -11242,16 +11466,183 @@ static job *dequeue(server *s) {
     return j;
 }
 
+static job *dequeue_nowait(server *s) {
+    pthread_mutex_lock(&s->mu);
+    job *j = s->head;
+    if (j) {
+        s->head = j->next;
+        if (!s->head) s->tail = NULL;
+        j->next = NULL;
+    }
+    pthread_mutex_unlock(&s->mu);
+    return j;
+}
+
+static void requeue_front(server *s, job *j) {
+    pthread_mutex_lock(&s->mu);
+    j->next = s->head;
+    s->head = j;
+    if (!s->tail) s->tail = j;
+    pthread_mutex_unlock(&s->mu);
+}
+
+static bool generation_lane_admit(server *s, generation_lane *lane, job *j) {
+    memset(lane, 0, sizeof(*lane));
+    lane->request_job = j;
+    lane->phase = GENERATION_LANE_ADMIT;
+    lane->slot = server_pick_slot(s, j);
+    if (!lane->slot) return false;
+    lane->slot->reserved = true;
+    server_bind_slot(s, lane->slot);
+    lane->phase = GENERATION_LANE_PREPARE;
+    return true;
+}
+
+static void generation_lane_signal(server *s, generation_lane *lane) {
+    if (lane->slot) {
+        server_bind_slot(s, lane->slot);
+        lane->slot->reserved = false;
+    }
+    if (!lane->cleanup_done) {
+        generation_decode_state_free(&lane->decode);
+        lane->cleanup_done = true;
+    }
+    job *j = lane->request_job;
+    pthread_mutex_lock(&j->mu);
+    j->done = true;
+    pthread_cond_signal(&j->cv);
+    pthread_mutex_unlock(&j->mu);
+    lane->phase = GENERATION_LANE_DONE;
+}
+
+static int generation_worker_capacity(bool batching, int nslots) {
+    if (!batching) return 1;
+    if (nslots < 1) return 1;
+    return nslots < 8 ? nslots : 8;
+}
+
 static void *worker_main(void *arg) {
     server *s = arg;
+    const bool batching = ds4_engine_decode_batch_supported(s->engine);
+    const int capacity = generation_worker_capacity(batching, s->nslots);
+    generation_lane lanes[8] = {0};
+    int nlanes = 0;
+
     for (;;) {
-        job *j = dequeue(s);
-        if (!j) break;
-        generate_job(s, j);
-        pthread_mutex_lock(&j->mu);
-        j->done = true;
-        pthread_cond_signal(&j->cv);
-        pthread_mutex_unlock(&j->mu);
+        if (nlanes == 0) {
+            job *j = dequeue(s);
+            if (!j) break;
+            if (!generation_lane_admit(s, &lanes[nlanes], j)) {
+                requeue_front(s, j);
+                continue;
+            }
+            nlanes++;
+        }
+        while (nlanes < capacity) {
+            job *j = dequeue_nowait(s);
+            if (!j) break;
+            if (!generation_lane_admit(s, &lanes[nlanes], j)) {
+                requeue_front(s, j);
+                break;
+            }
+            nlanes++;
+        }
+
+        for (int i = 0; i < nlanes; i++) {
+            generation_lane *lane = &lanes[i];
+            if (lane->phase != GENERATION_LANE_PREPARE) continue;
+            server_bind_slot(s, lane->slot);
+            lane->phase = generation_lane_prepare(s, lane) ?
+                GENERATION_LANE_READY : GENERATION_LANE_SIGNAL;
+        }
+
+        int eval_lane[8];
+        ds4_session *eval_session[8];
+        int eval_token[8];
+        int neval = 0;
+        for (int i = 0; i < nlanes; i++) {
+            generation_lane *lane = &lanes[i];
+            if (lane->phase != GENERATION_LANE_READY) continue;
+            server_bind_slot(s, lane->slot);
+            generation_decode_state *d = &lane->decode;
+            if (g_stop_requested || d->completion >= d->max_tokens ||
+                ds4_session_pos(lane->slot->session) >=
+                    ds4_session_ctx(lane->slot->session)) {
+                lane->phase = GENERATION_LANE_FINALIZE;
+                continue;
+            }
+            const generation_decode_result sampled =
+                generation_lane_sample_pending(s, lane->request_job, d);
+            if (sampled != GENERATION_DECODE_ACTIVE) {
+                lane->phase = GENERATION_LANE_FINALIZE;
+                continue;
+            }
+            eval_lane[neval] = i;
+            eval_session[neval] = lane->slot->session;
+            eval_token[neval] = d->pending_token;
+            neval++;
+        }
+
+        if (neval >= 2) {
+            char batch_err[160] = {0};
+            const int failed = ds4_session_eval_batch(eval_session, eval_token,
+                                                       (uint32_t)neval,
+                                                       batch_err,
+                                                       sizeof(batch_err));
+            for (int k = 0; k < neval; k++) {
+                generation_lane *lane = &lanes[eval_lane[k]];
+                generation_decode_state *d = &lane->decode;
+                if (failed) {
+                    d->finish = "error";
+                    d->ntok = 0;
+                    snprintf(d->err, sizeof(d->err), "%s",
+                             batch_err[0] ? batch_err : "batched decode failed");
+                    lane->phase = GENERATION_LANE_FINALIZE;
+                } else {
+                    d->toks[0] = d->pending_token;
+                    d->ntok = 1;
+                }
+            }
+        } else if (neval == 1) {
+            generation_lane *lane = &lanes[eval_lane[0]];
+            server_bind_slot(s, lane->slot);
+            if (generation_lane_eval_pending_single(
+                    s, lane->request_job, &lane->decode) !=
+                GENERATION_DECODE_ACTIVE) {
+                lane->phase = GENERATION_LANE_FINALIZE;
+            }
+        }
+
+        for (int k = 0; k < neval; k++) {
+            generation_lane *lane = &lanes[eval_lane[k]];
+            if (lane->phase != GENERATION_LANE_READY) continue;
+            server_bind_slot(s, lane->slot);
+            if (!generation_lane_consume_evaluated(s, lane))
+                lane->phase = GENERATION_LANE_FINALIZE;
+        }
+
+        for (int i = 0; i < nlanes; i++) {
+            generation_lane *lane = &lanes[i];
+            if (lane->phase != GENERATION_LANE_FINALIZE) continue;
+            server_bind_slot(s, lane->slot);
+            if (generation_lane_finalize_response(s, lane)) {
+                lane->cleanup_done = true;
+                lane->phase = GENERATION_LANE_SIGNAL;
+            } else {
+                lane->phase = GENERATION_LANE_READY;
+            }
+        }
+
+        for (int i = 0; i < nlanes; ) {
+            if (lanes[i].phase != GENERATION_LANE_SIGNAL) {
+                i++;
+                continue;
+            }
+            generation_lane_signal(s, &lanes[i]);
+            nlanes--;
+            if (i != nlanes) lanes[i] = lanes[nlanes];
+            memset(&lanes[nlanes], 0, sizeof(lanes[nlanes]));
+        }
     }
     return NULL;
 }

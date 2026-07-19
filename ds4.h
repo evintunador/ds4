@@ -262,6 +262,12 @@ int ds4_session_token_logprob(ds4_session *s, int token, ds4_token_score *out);
 int ds4_session_copy_logits(ds4_session *s, float *out, int cap);
 int ds4_session_set_logits(ds4_session *s, const float *logits, int n);
 int ds4_session_eval(ds4_session *s, int token, char *err, size_t errlen);
+/* True when this engine can evaluate two or more independent decode sessions
+ * with ds4_session_eval_batch().  Singleton calls retain ds4_session_eval()
+ * semantics and do not require this predicate to be true. */
+bool ds4_engine_decode_batch_supported(const ds4_engine *e);
+int ds4_session_eval_batch(ds4_session *const *sessions, const int *tokens,
+                           uint32_t n_sessions, char *err, size_t errlen);
 int ds4_session_eval_speculative_argmax(ds4_session *s, int first_token,
                                         int max_tokens, int eos_token,
                                         int *accepted, int accepted_cap,
