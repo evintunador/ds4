@@ -1205,6 +1205,7 @@ typedef struct {
     float top_p;
     float min_p;
     uint64_t seed;
+    uint64_t rng_state;
     int pause_ms;
     int power_percent;
     uint32_t prefill_chunk;
@@ -1558,6 +1559,8 @@ static eval_config parse_options(int argc, char **argv) {
             c.min_p = parse_float_arg(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
         } else if (!strcmp(arg, "--seed")) {
             c.seed = parse_u64_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--rng-state")) {
+            c.rng_state = parse_u64_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--trace")) {
             c.trace_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--regrade-trace")) {
@@ -4214,7 +4217,12 @@ int main(int argc, char **argv) {
     bool split_ui = !cfg.plain && isatty(STDOUT_FILENO);
     tui_start(&ui, eval_cases, ncases, cfg.max_tokens, split_ui);
 
-    uint64_t rng = cfg.seed;
+    /* Sampling draws from one RNG stream threaded through every case, so a
+     * partial run cannot normally be continued.  --rng-state <u64> restores
+     * the stream from the "rng_state_after" trace checkpoint of the last
+     * completed case; combined with --case-sequence for the remaining cases
+     * it reproduces the exact token streams of an uninterrupted run. */
+    uint64_t rng = cfg.rng_state ? cfg.rng_state : cfg.seed;
     int rc = 0;
     int next = 0;
     int sequence_pos = 0;
@@ -4241,6 +4249,16 @@ int main(int argc, char **argv) {
             break;
         }
         if (result == EVAL_RUN_QUIT) break;
+        if (trace && cfg.plain) {
+            /* Resume checkpoint: plain mode only, written only after the
+             * case above ran to completion (a kill mid-case leaves none),
+             * so the last one present in a killed run's trace is always
+             * safe.  TUI runs can stop/switch cases mid-stream, which
+             * would checkpoint a mid-case RNG, so they get none. */
+            fprintf(trace, "rng_state_after: case %d state %llu\n\n",
+                    next + 1, (unsigned long long)rng);
+            fflush(trace);
+        }
         /* A successful case should advance to the next pending benchmark.  If a
          * stale quit flag ever survives here, clear it; real q handling either
          * returns EVAL_RUN_QUIT from run_one_case() or is consumed at the top of
