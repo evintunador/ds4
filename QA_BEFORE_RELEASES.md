@@ -85,6 +85,45 @@ runs.
   graded score is informational; a score difference is by definition a
   stream divergence, i.e. a parity bug.
 
+## 2c. Metal Continuous-Batching Gate
+
+Run this gate for changes to Metal decode graphs, session batching, scheduler
+integration, or fused/decomposed batch kernels.  Keep correctness runs separate
+from timing runs, and record hardware and thermal conditions for timing.
+
+- Build the relevant binaries: `make ds4-server ds4_test ds4-eval`.
+- Run isolated primitives and exact engine referees:
+  `./ds4_test --metal-kernels`,
+  `./ds4_test --metal-session-batch`, and
+  `./ds4_test --metal-session-batch-4k`.
+- Run the balanced-order timings (not the default correctness suite):
+  `./ds4_test --metal-session-batch-timing` and
+  `./ds4_test --metal-shared-gate-up-batch-timing`.
+- Run server and generation-vector checks:
+  `./ds4_test --server`,
+  `./ds4_test --logprob-vectors`, and
+  `./ds4_test --local-golden-vectors`.
+- Run the answer extractor gate: `./ds4-eval --self-test-extractors`.
+- Run the deterministic four-question integration check:
+  `./ds4-eval -m ds4flash.gguf --plain --questions 4 --tokens 8192 --temp 1.0 --seed 1`.
+  The gate is **4/4**: q1 `PASSED`/6266/`B`, q2 `PASSED`/942/`C`, q3
+  `PASSED`/1108/`70`, q4 `PASSED`/7771/`C`.  GREEN as of 2026-07-19 (owner
+  delegated the color call after reviewing the investigation).  History: the
+  old `--temp 0 --tokens 2048` form went red on 2026-07-18; investigation
+  showed a double harness artifact, not a model regression — (1) argmax
+  decoding loops forever on q1 (it derives `B`≈81.6yr repeatedly and never
+  commits, even at 8192 tokens with the forced `</think>` escape), and (2)
+  the old token-count table was recorded upstream in May on other hardware,
+  ~68 engine commits before our fork base, so exact counts could never
+  reproduce.  q1 and q4 both pass under seeded sampling.  Determinism of the
+  seeded form verified: 3 consecutive runs, byte-identical traces (modulo
+  timestamps).  The baseline table in README.md is machine/build/model-pinned;
+  re-record it (3x determinism check included) after any engine-numerics
+  change or upstream sync instead of chasing stale counts.
+- The 32k continuous-batching regime remains deferred; it is not a blocker for
+  the current Metal development gate.  Record that deferral explicitly rather
+  than implying it was run.
+
 ## 3. Metal Flash Path
 
 Use the normal Flash GGUF that 128 GB users run.

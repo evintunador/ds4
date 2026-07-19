@@ -612,19 +612,33 @@ q1..q4 token-count gate in the test plan:
   -m ds4flash.gguf \
   --plain \
   --questions 4 \
-  --tokens 2048 \
-  --temp 0 \
+  --tokens 8192 \
+  --temp 1.0 \
   --seed 1
 ```
 
-The generated-token counts must stay aligned with the baseline:
+The gate uses seeded sampling rather than `--temp 0`: pure argmax sends the
+model into a non-terminating reasoning loop on q1 (verified at both 2048 and
+8192 token budgets — it derives the right answer, then re-derives it forever),
+so greedy pass/fail was an artifact of what the extractor found in truncated
+text. Seeded sampling at these settings is fully deterministic: three
+back-to-back runs produced byte-identical traces (modulo timestamps).
+
+The generated-token counts must stay aligned with the baseline. This baseline
+is machine- and build-pinned (recorded 2026-07-19 on an M5 Max 128GB, Metal
+backend, branch `continuous-batching`, model
+`DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix.gguf`);
+re-record it after any upstream sync or engine-numerics change rather than
+chasing exact counts recorded elsewhere — the previous table (q1 `B`@2048 cap,
+q2 438, q3 666, q4 miss) was recorded upstream in May on different hardware
+and predated ~68 engine commits, which is why it could never reproduce here:
 
 | Question | Expected state | Expected generated tokens | Expected given/correct |
 |---:|---|---:|---|
-| 1 | `PASSED` | 2048 | `B` / `B` |
-| 2 | `PASSED` | 438 | `C` / `C` |
-| 3 | `PASSED` | 666 | `70` / `70` |
-| 4 | `FAILED` | 2048 | `A` / `C` |
+| 1 | `PASSED` | 6266 | `B` / `B` |
+| 2 | `PASSED` | 942 | `C` / `C` |
+| 3 | `PASSED` | 1108 | `70` / `70` |
+| 4 | `PASSED` | 7771 | `C` / `C` |
 
 The first 75 embedded questions are interleaved as 25 GPQA Diamond, 25 audited
 SuperGPQA, and 25 AIME 2025 problems. The final 17 are an audited COMPSEC

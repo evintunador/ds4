@@ -19,3 +19,4 @@ __pycache__/
 tests/batch-fixtures/lanes*/
 ds4_batch_parity
 ds4_batch_eval
+tests/eval-ci/
