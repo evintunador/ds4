@@ -132,6 +132,16 @@ from timing runs, and record hardware and thermal conditions for timing.
   a batching bug); (5) across intentional numerics changes, compare paired
   per-question outcomes (McNemar-style) against a seed-variance noise floor
   measured with extra seeds (`SEEDS="1 2 3" tests/run_full92_ci.sh`).
+- Tier-3 baseline RECORDED 2026-07-19 (seed 1, temp 1.0, tokens 8192, same
+  machine/build/model pin as the q1-q4 table): **67/92 (72.8%)** in 4h14m —
+  AIME2025 13/25, GPQA Diamond 17/25, SuperGPQA 21/25, COMPSEC 16/17.
+  26 cases hit the 8192 cap; 19 of the 25 failures are cap-hits (mostly
+  AIME long derivations), only ~6 finished and answered wrong. The cap is
+  therefore load-bearing for the score: comparisons are valid only at the
+  same --tokens budget. Naive 95% binomial CI on the aggregate is ±9pts —
+  regression checks should use the paired per-question outcomes from the
+  stored trace, not the aggregate. Cases 1-4 of the stored trace reproduce
+  the q1-q4 gate table exactly (per-case RNG cross-check).
 - The 32k continuous-batching regime remains deferred; it is not a blocker for
   the current Metal development gate.  Record that deferral explicitly rather
   than implying it was run.
