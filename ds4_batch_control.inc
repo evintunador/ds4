@@ -311,8 +311,7 @@ static void ds4_bstage_batch_compressors(
     for (uint32_t b = 0; b < n_lanes; b++) {
         if (!fired[b]) continue;
         ds4_layer_cache *cache = &lanes[b].cache->layer[il];
-        kv_cache_push_comp(cache->attn_comp_kv, &cache->n_comp, cache->comp_cap,
-                           DS4_N_HEAD_DIM, lanes[b].scratch->comp);
+        kv_cache_append_attn_comp(cache, lanes[b].scratch->comp);
     }
 
     if (ratio != 4) return;
@@ -332,8 +331,7 @@ static void ds4_bstage_batch_compressors(
     for (uint32_t b = 0; b < n_lanes; b++) {
         if (!fired[b]) continue;
         ds4_layer_cache *cache = &lanes[b].cache->layer[il];
-        kv_cache_push_comp(cache->index_comp_kv, &cache->n_index_comp, cache->comp_cap,
-                           DS4_N_INDEXER_HEAD_DIM, lanes[b].scratch->index_comp);
+        kv_cache_append_index_comp(cache, lanes[b].scratch->index_comp);
     }
 }
 

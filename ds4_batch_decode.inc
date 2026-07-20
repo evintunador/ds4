@@ -246,8 +246,7 @@ static void ds4_bstage_naive_compressors(
                                                  il,
                                                  lane->pos,
                                                  scratch)) {
-            kv_cache_push_comp(cache->attn_comp_kv, &cache->n_comp, cache->comp_cap,
-                               DS4_N_HEAD_DIM, scratch->comp);
+            kv_cache_append_attn_comp(cache, scratch->comp);
         }
         if (ratio == 4) {
             if (compressor_decode_one_decode_scratch(scratch->index_comp, model,
@@ -263,8 +262,7 @@ static void ds4_bstage_naive_compressors(
                                                      il,
                                                      lane->pos,
                                                      scratch)) {
-                kv_cache_push_comp(cache->index_comp_kv, &cache->n_index_comp, cache->comp_cap,
-                                   DS4_N_INDEXER_HEAD_DIM, scratch->index_comp);
+                kv_cache_append_index_comp(cache, scratch->index_comp);
             }
         }
     }

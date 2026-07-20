@@ -8303,7 +8303,8 @@ typedef struct {
     uint32_t cap_raw;
 
     uint32_t compress_ratio;
-    uint32_t comp_cap;
+    uint32_t comp_cap;     /* logical max compressed rows (full ctx) */
+    uint32_t comp_alloc;   /* rows physically allocated so far (grows lazily) */
     uint32_t n_comp;
     float *attn_comp_kv;
     float *attn_state_kv;
@@ -8479,6 +8480,13 @@ static void cpu_decode_scratch_free(ds4_cpu_decode_scratch *scratch) {
     memset(scratch, 0, sizeof(*scratch));
 }
 
+/* Initial compressed-row allocation per layer. The comp caches can eventually
+ * hold comp_cap = ctx/ratio rows, but at the production 1M ctx that is ~15GB of
+ * dirty pages per session slot even for an empty conversation. We instead
+ * allocate this many rows up front and grow geometrically as the conversation
+ * actually extends (see kv_cache_grow_comp), so an idle slot costs a few MB. */
+#define DS4_KV_COMP_INITIAL_ROWS 4096u
+
 /* Allocate per-layer KV state: a raw sliding window for all layers, plus
  * compressed attention/indexer caches for layers whose ratio is nonzero. */
 static void kv_cache_init(ds4_kv_cache *cache, uint32_t ctx_size, uint32_t raw_cap) {
@@ -8498,11 +8506,14 @@ static void kv_cache_init(ds4_kv_cache *cache, uint32_t ctx_size, uint32_t raw_c
         if (ratio != 0) {
             const uint32_t coff = ratio == 4 ? 2u : 1u;
             const uint32_t comp_cap = ctx_size / ratio + 2;
+            const uint32_t comp_alloc = comp_cap < DS4_KV_COMP_INITIAL_ROWS
+                                            ? comp_cap : DS4_KV_COMP_INITIAL_ROWS;
             const uint32_t attn_width = coff * DS4_N_HEAD_DIM;
             const uint32_t attn_rows = coff * ratio;
 
             cache->layer[il].comp_cap = comp_cap;
-            cache->layer[il].attn_comp_kv = xmalloc_zeroed((size_t)comp_cap * DS4_N_HEAD_DIM, sizeof(float));
+            cache->layer[il].comp_alloc = comp_alloc;
+            cache->layer[il].attn_comp_kv = xmalloc_zeroed((size_t)comp_alloc * DS4_N_HEAD_DIM, sizeof(float));
             cache->layer[il].attn_state_kv = xmalloc_zeroed((size_t)attn_width * attn_rows, sizeof(float));
             cache->layer[il].attn_state_score = xmalloc((size_t)attn_width * attn_rows * sizeof(float));
             for (uint64_t i = 0; i < (uint64_t)attn_width * attn_rows; i++) {
@@ -8512,7 +8523,7 @@ static void kv_cache_init(ds4_kv_cache *cache, uint32_t ctx_size, uint32_t raw_c
             if (ratio == 4) {
                 const uint32_t index_width = coff * DS4_N_INDEXER_HEAD_DIM;
                 const uint32_t index_rows = coff * ratio;
-                cache->layer[il].index_comp_kv = xmalloc_zeroed((size_t)comp_cap * DS4_N_INDEXER_HEAD_DIM, sizeof(float));
+                cache->layer[il].index_comp_kv = xmalloc_zeroed((size_t)comp_alloc * DS4_N_INDEXER_HEAD_DIM, sizeof(float));
                 cache->layer[il].index_state_kv = xmalloc_zeroed((size_t)index_width * index_rows, sizeof(float));
                 cache->layer[il].index_state_score = xmalloc((size_t)index_width * index_rows * sizeof(float));
                 for (uint64_t i = 0; i < (uint64_t)index_width * index_rows; i++) {
@@ -8558,6 +8569,51 @@ static void kv_cache_push_comp(float *rows, uint32_t *n_rows, uint32_t cap_rows,
     float *dst = rows + (uint64_t)(*n_rows) * row_dim;
     for (uint32_t i = 0; i < row_dim; i++) dst[i] = f16_to_f32(f32_to_f16(kv[i]));
     (*n_rows)++;
+}
+
+/* Ensure the layer's compressed caches can hold at least need_rows, growing
+ * geometrically (capped at comp_cap) so appends stay amortized O(1). Newly
+ * grown rows are eagerly zeroed here rather than lazily on first touch: the
+ * same VM-fault reasoning as xmalloc_zeroed applies (keep faults out of the
+ * decode loop; avoid the Darwin calloc panic). A moved buffer is safe because
+ * every reader re-reads cache->attn_comp_kv / index_comp_kv fresh. */
+static void kv_cache_grow_comp(ds4_layer_cache *c, uint32_t need_rows) {
+    if (need_rows <= c->comp_alloc) return;
+    uint32_t new_alloc = c->comp_alloc ? c->comp_alloc : DS4_KV_COMP_INITIAL_ROWS;
+    while (new_alloc < need_rows) {
+        if (new_alloc > c->comp_cap - new_alloc) { new_alloc = c->comp_cap; break; }
+        new_alloc *= 2u;
+    }
+    if (new_alloc > c->comp_cap) new_alloc = c->comp_cap;
+    if (new_alloc <= c->comp_alloc) return;
+
+    const uint32_t added = new_alloc - c->comp_alloc;
+    if (c->attn_comp_kv) {
+        c->attn_comp_kv = xrealloc(c->attn_comp_kv,
+                                   (size_t)new_alloc * DS4_N_HEAD_DIM * sizeof(float));
+        memset(c->attn_comp_kv + (size_t)c->comp_alloc * DS4_N_HEAD_DIM, 0,
+               (size_t)added * DS4_N_HEAD_DIM * sizeof(float));
+    }
+    if (c->index_comp_kv) {
+        c->index_comp_kv = xrealloc(c->index_comp_kv,
+                                    (size_t)new_alloc * DS4_N_INDEXER_HEAD_DIM * sizeof(float));
+        memset(c->index_comp_kv + (size_t)c->comp_alloc * DS4_N_INDEXER_HEAD_DIM, 0,
+               (size_t)added * DS4_N_INDEXER_HEAD_DIM * sizeof(float));
+    }
+    c->comp_alloc = new_alloc;
+}
+
+/* Grow-then-append helpers: the only supported way to add a compressed row.
+ * They keep comp_alloc >= n_comp / n_index_comp so every reader that walks
+ * [0, n_comp) stays in bounds. */
+static void kv_cache_append_attn_comp(ds4_layer_cache *c, const float *kv) {
+    kv_cache_grow_comp(c, c->n_comp + 1u);
+    kv_cache_push_comp(c->attn_comp_kv, &c->n_comp, c->comp_cap, DS4_N_HEAD_DIM, kv);
+}
+
+static void kv_cache_append_index_comp(ds4_layer_cache *c, const float *kv) {
+    kv_cache_grow_comp(c, c->n_index_comp + 1u);
+    kv_cache_push_comp(c->index_comp_kv, &c->n_index_comp, c->comp_cap, DS4_N_INDEXER_HEAD_DIM, kv);
 }
 
 /* After prefill, clear unused compressor state rows so decode starts from the
@@ -9319,7 +9375,7 @@ static void layer_attention_raw_swa_one(
                                   ratio,
                                   il,
                                   pos)) {
-            kv_cache_push_comp(cache->attn_comp_kv, &cache->n_comp, cache->comp_cap, DS4_N_HEAD_DIM, comp);
+            kv_cache_append_attn_comp(cache, comp);
         }
         free(comp);
 
@@ -9337,7 +9393,7 @@ static void layer_attention_raw_swa_one(
                                       ratio,
                                       il,
                                       pos)) {
-                kv_cache_push_comp(cache->index_comp_kv, &cache->n_index_comp, cache->comp_cap, DS4_N_INDEXER_HEAD_DIM, index_comp);
+                kv_cache_append_index_comp(cache, index_comp);
             }
             free(index_comp);
 
@@ -9555,7 +9611,7 @@ static void layer_attention_raw_swa_batch(
                                                          il,
                                                          pos);
             if (have_comp) {
-                kv_cache_push_comp(cache->attn_comp_kv, &cache->n_comp, cache->comp_cap, DS4_N_HEAD_DIM, comp);
+                kv_cache_append_attn_comp(cache, comp);
             }
 
             if (ratio == 4) {
@@ -9573,7 +9629,7 @@ static void layer_attention_raw_swa_batch(
                                                                    il,
                                                                    pos);
                 if (have_index_comp) {
-                    kv_cache_push_comp(cache->index_comp_kv, &cache->n_index_comp, cache->comp_cap, DS4_N_INDEXER_HEAD_DIM, index_comp);
+                    kv_cache_append_index_comp(cache, index_comp);
                 }
                 if (profile) t_tl_compress += now_sec() - tx;
 
@@ -9803,7 +9859,7 @@ static void layer_forward_raw_swa_one(
                                                  il,
                                                  pos,
                                                  scratch)) {
-            kv_cache_push_comp(cache->attn_comp_kv, &cache->n_comp, cache->comp_cap, DS4_N_HEAD_DIM, scratch->comp);
+            kv_cache_append_attn_comp(cache, scratch->comp);
         }
 
         if (ratio == 4) {
@@ -9820,8 +9876,7 @@ static void layer_forward_raw_swa_one(
                                                      il,
                                                      pos,
                                                      scratch)) {
-                kv_cache_push_comp(cache->index_comp_kv, &cache->n_index_comp, cache->comp_cap,
-                                   DS4_N_INDEXER_HEAD_DIM, scratch->index_comp);
+                kv_cache_append_index_comp(cache, scratch->index_comp);
             }
             if (profile) t_compress = now_sec() - t0;
         } else if (profile) {
@@ -25016,6 +25071,10 @@ int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, c
             if (ratio == 0) continue;
             layer->n_comp = n_comp[il];
             layer->n_index_comp = n_index_comp[il];
+            /* Grow the lazily-sized comp buffers to fit the restored rows before
+             * bulk-reading into them (counts were validated <= comp_cap above). */
+            kv_cache_grow_comp(layer, n_comp[il] > n_index_comp[il]
+                                          ? n_comp[il] : n_index_comp[il]);
             if (payload_read_bytes(fp,
                                    layer->attn_comp_kv,
                                    (uint64_t)n_comp[il] * DS4_N_HEAD_DIM * sizeof(float),
