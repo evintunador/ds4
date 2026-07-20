@@ -1205,6 +1205,7 @@ typedef struct {
     float top_p;
     float min_p;
     uint64_t seed;
+    int batch;
     int pause_ms;
     int power_percent;
     uint32_t prefill_chunk;
@@ -1558,6 +1559,8 @@ static eval_config parse_options(int argc, char **argv) {
             c.min_p = parse_float_arg(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
         } else if (!strcmp(arg, "--seed")) {
             c.seed = parse_u64_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--batch")) {
+            c.batch = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--trace")) {
             c.trace_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--regrade-trace")) {
@@ -1683,6 +1686,18 @@ static eval_config parse_options(int argc, char **argv) {
         fprintf(stderr,
                 "ds4-eval: --soft-limit-reply-budget (%d) must be >= --hard-limit-reply-budget (%d)\n",
                 c.soft_limit_reply_budget, c.hard_limit_reply_budget);
+        exit(2);
+    }
+    if (c.batch < 0 || c.batch > 8) {
+        fprintf(stderr, "ds4-eval: --batch must be between 2 and 8\n");
+        exit(2);
+    }
+    if (c.batch > 1 && !c.plain) {
+        fprintf(stderr, "ds4-eval: --batch requires --plain (no TUI lanes)\n");
+        exit(2);
+    }
+    if (c.batch > 1 && c.regrade_trace_path) {
+        fprintf(stderr, "ds4-eval: --batch cannot be combined with --regrade-trace\n");
         exit(2);
     }
     return c;
@@ -3631,6 +3646,307 @@ static uint64_t eval_case_rng(uint64_t seed, int case_idx) {
     return z ^ (z >> 31);
 }
 
+static int next_pending_case(eval_ui *ui, int start);
+
+/* ------------------------------------------------ batched plain runner
+ *
+ * --batch N drives N concurrent decode lanes through
+ * ds4_session_eval_batch() with continuous admission: a retired lane
+ * (EOS/cap) immediately prefills the next pending case.  Per-case RNG
+ * plus bitwise lane-batched kernels mean every case must reproduce the
+ * exact token stream of a B=1 run; diffing the traces IS the batching
+ * quality check.  Plain mode only; trace blocks are written in
+ * completion order (batch traces are not prefix-resumable).
+ *
+ * The per-token think-close governor below is a deliberate copy of the
+ * one in run_one_case(): sharing it would mean refactoring the pinned
+ * B=1 path, and the trace diff against B=1 continuously verifies the
+ * two stay equivalent.  If you change one, change both. */
+
+typedef struct {
+    int idx;                 /* embedded case index, -1 when lane empty */
+    ds4_session *session;
+    uint64_t rng;
+    byte_buf raw;
+    char *question;
+    int prompt_tokens;
+    int generation_limit;
+    int generated;
+    bool in_think;
+    int forced_close_pos;
+    int last_token;          /* sampled, pending evaluation */
+    eval_think_close_info think_close;
+    double t0;
+} eval_batch_lane;
+
+static void eval_batch_lane_reset(eval_batch_lane *lane) {
+    free(lane->question);
+    buf_free(&lane->raw);
+    lane->question = NULL;
+    memset(&lane->raw, 0, sizeof(lane->raw));
+    lane->idx = -1;
+}
+
+/* One governor+sample decision from the lane's current logits.  Mirrors
+ * the B=1 block in run_one_case() exactly.  Returns the chosen token and
+ * records a first think-close event on the lane. */
+static int eval_batch_lane_next_token(eval_batch_lane *lane,
+                                      const eval_config *cfg,
+                                      const ds4_tokens *close_toks) {
+    int remaining_budget = lane->generation_limit - lane->generated;
+    int close_rank = 0;
+    int token = -1;
+    eval_think_close_kind close_kind = EVAL_THINK_CLOSE_NONE;
+    if (lane->in_think && close_toks->len > 0) {
+        if (lane->forced_close_pos >= 0) {
+            token = close_toks->v[lane->forced_close_pos++];
+            if (lane->forced_close_pos >= close_toks->len) lane->forced_close_pos = -1;
+        } else if (remaining_budget <= cfg->hard_limit_reply_budget) {
+            close_kind = EVAL_THINK_CLOSE_HARD;
+            token = close_toks->v[0];
+            lane->forced_close_pos = close_toks->len > 1 ? 1 : -1;
+        } else if (remaining_budget <= cfg->soft_limit_reply_budget &&
+                   close_toks->len == 1) {
+            close_rank = token_rank_in_top(lane->session, close_toks->v[0],
+                                           cfg->soft_limit_think_close_rank);
+            if (close_rank > 0) {
+                close_kind = EVAL_THINK_CLOSE_SOFT;
+                token = close_toks->v[0];
+            }
+        }
+    }
+    if (token < 0)
+        token = ds4_session_sample(lane->session, cfg->temperature, 0,
+                                   cfg->top_p, cfg->min_p, &lane->rng);
+    if (close_kind != EVAL_THINK_CLOSE_NONE &&
+        lane->think_close.kind == EVAL_THINK_CLOSE_NONE) {
+        lane->think_close.kind = close_kind;
+        lane->think_close.token_index = lane->generated + 1;
+        lane->think_close.remaining_budget = remaining_budget;
+        lane->think_close.rank = close_rank;
+    }
+    return token;
+}
+
+/* Grade and record a finished lane, mirroring run_one_case()'s tail. */
+static void eval_batch_lane_retire(eval_batch_lane *lane,
+                                   const eval_config *cfg, eval_ui *ui,
+                                   FILE *trace, bool use_plain_color) {
+    const eval_case *tc = &eval_cases[lane->idx];
+    const ds4_think_mode think_mode =
+        ds4_think_mode_for_context(cfg->think_mode, cfg->ctx_size);
+    const char *raw_text = lane->raw.v ? lane->raw.v : "";
+    char got[EVAL_ANSWER_MAX];
+    find_case_answer(tc, raw_text, got, sizeof(got));
+    snprintf(ui->guess[lane->idx], EVAL_ANSWER_MAX, "%s", got);
+    bool pass = answer_matches(tc, got);
+    ui->status[lane->idx] = pass ? EVAL_PASSED : EVAL_FAILED;
+    ui->generated_tokens[lane->idx] = lane->generated;
+    double sec = now_sec() - lane->t0;
+    trace_write_case(trace, cfg, tc, lane->idx, ui->ncases,
+                     pass ? "PASSED" : "FAILED", NULL,
+                     eval_system_prompt(), lane->question, raw_text,
+                     think_mode, lane->prompt_tokens, lane->generated, sec,
+                     got, &lane->think_close);
+    if (trace) {
+        fprintf(trace, "case_complete: %d\n\n", lane->idx + 1);
+        fflush(trace);
+    }
+    printf("%s[%d/%d]%s %s%s%s got %s expected %s (%.1fs, %d tokens)\n",
+           use_plain_color ? ANSI_BOLD : "", lane->idx + 1, ui->ncases,
+           use_plain_color ? ANSI_RESET : "",
+           use_plain_color ? (pass ? ANSI_GREEN : ANSI_RED) : "",
+           pass ? "PASSED" : "FAIL",
+           use_plain_color ? ANSI_RESET : "",
+           got, tc->answer, sec, lane->generated);
+    fflush(stdout);
+}
+
+/* Admit case idx into an empty lane: build/encode the prompt, prefill,
+ * and run the first governor+sample from the prefill logits.  Returns
+ * false when the case was consumed without occupying the lane (skip),
+ * true when the lane is live (or a fatal error set *fatal). */
+static bool eval_batch_lane_admit(ds4_engine *engine, eval_batch_lane *lane,
+                                  const eval_config *cfg, eval_ui *ui,
+                                  FILE *trace, int idx, const ds4_tokens *close_toks,
+                                  int eos, bool use_plain_color, bool *fatal) {
+    const eval_case *tc = &eval_cases[idx];
+    const ds4_think_mode think_mode =
+        ds4_think_mode_for_context(cfg->think_mode, cfg->ctx_size);
+    const char *system = eval_system_prompt();
+    char *question = build_question_prompt(tc);
+    if (!question) {
+        fprintf(stderr, "ds4-eval: failed to allocate prompt\n");
+        *fatal = true;
+        return false;
+    }
+    ds4_tokens prompt = {0};
+    ds4_encode_chat_prompt(engine, system, question, think_mode, &prompt);
+    ui->prompt_tokens[idx] = prompt.len;
+    ui->generated_tokens[idx] = 0;
+
+    int generation_limit = cfg->max_tokens;
+    int ctx_generation_limit = cfg->ctx_size - prompt.len;
+    if (ctx_generation_limit < generation_limit) generation_limit = ctx_generation_limit;
+    if (prompt.len >= cfg->ctx_size || generation_limit < 1) {
+        ui->guess[idx][0] = '\0';
+        ui->status[idx] = EVAL_SKIPPED;
+        trace_write_case(trace, cfg, tc, idx, ui->ncases, "SKIPPED",
+                         "prompt does not fit context", system, question, "",
+                         think_mode, prompt.len, 0, 0.0, "?", NULL);
+        printf("\n[%d/%d] SKIPPED %s/%s prompt=%d ctx=%d\n",
+               idx + 1, ui->ncases, tc->source, tc->id, prompt.len, cfg->ctx_size);
+        free(question);
+        ds4_tokens_free(&prompt);
+        return false;
+    }
+
+    char err[256];
+    if (ds4_session_sync(lane->session, &prompt, err, sizeof(err)) != 0) {
+        fprintf(stderr, "ds4-eval: prefill failed for %s: %s\n", tc->id, err);
+        trace_write_case(trace, cfg, tc, idx, ui->ncases, "ERROR", err,
+                         system, question, "", think_mode, prompt.len, 0, 0.0,
+                         "?", NULL);
+        free(question);
+        ds4_tokens_free(&prompt);
+        *fatal = true;
+        return false;
+    }
+
+    lane->idx = idx;
+    lane->rng = eval_case_rng(cfg->seed, idx);
+    memset(&lane->raw, 0, sizeof(lane->raw));
+    lane->question = question;
+    lane->prompt_tokens = prompt.len;
+    lane->generation_limit = generation_limit;
+    lane->generated = 0;
+    lane->in_think = ds4_think_mode_enabled(think_mode);
+    lane->forced_close_pos = -1;
+    memset(&lane->think_close, 0, sizeof(lane->think_close));
+    lane->t0 = now_sec();
+    ds4_tokens_free(&prompt);
+    printf("[%d/%d] %s/%s admitted\n", idx + 1, ui->ncases, tc->source, tc->title);
+    fflush(stdout);
+
+    lane->last_token = eval_batch_lane_next_token(lane, cfg, close_toks);
+    if (lane->last_token == eos) {
+        /* B=1 breaks before evaluating EOS: empty output, graded as-is. */
+        eval_batch_lane_retire(lane, cfg, ui, trace, use_plain_color);
+        eval_batch_lane_reset(lane);
+        return false;
+    }
+    ui->status[idx] = EVAL_THINKING;
+    return true;
+}
+
+static int run_batched_cases(ds4_engine *engine, ds4_session **sessions,
+                             const eval_config *cfg, eval_ui *ui, FILE *trace,
+                             const int *case_sequence, int case_sequence_len) {
+    const bool use_plain_color = isatty(STDOUT_FILENO);
+    const ds4_think_mode think_mode =
+        ds4_think_mode_for_context(cfg->think_mode, cfg->ctx_size);
+    const int eos = ds4_token_eos(engine);
+    ds4_tokens close_toks = {0};
+    if (ds4_think_mode_enabled(think_mode))
+        ds4_tokenize_text(engine, "</think>", &close_toks);
+
+    const int nlanes = cfg->batch;
+    eval_batch_lane *lanes = calloc((size_t)nlanes, sizeof(*lanes));
+    if (!lanes) {
+        ds4_tokens_free(&close_toks);
+        return 1;
+    }
+    for (int i = 0; i < nlanes; i++) {
+        lanes[i].idx = -1;
+        lanes[i].session = sessions[i];
+    }
+
+    int rc = 0;
+    int sequence_pos = 0;
+    int next_case = 0;
+    bool fatal = false;
+
+    for (;;) {
+        /* Fill empty lanes from the pending set, in case order. */
+        for (int i = 0; i < nlanes && !fatal; i++) {
+            while (lanes[i].idx < 0) {
+                int idx = -1;
+                if (case_sequence_len > 0) {
+                    if (sequence_pos >= case_sequence_len) break;
+                    idx = case_sequence[sequence_pos++];
+                } else {
+                    idx = next_pending_case(ui, next_case);
+                    if (idx < 0) break;
+                    next_case = idx + 1;
+                }
+                if (eval_batch_lane_admit(engine, &lanes[i], cfg, ui, trace, idx,
+                                          &close_toks, eos, use_plain_color,
+                                          &fatal))
+                    break;
+            }
+        }
+        uint32_t n_active = 0;
+        ds4_session *step_sessions[8];
+        int step_tokens[8];
+        int step_lane[8];
+        for (int i = 0; i < nlanes; i++) {
+            if (lanes[i].idx < 0) continue;
+            step_sessions[n_active] = lanes[i].session;
+            step_tokens[n_active] = lanes[i].last_token;
+            step_lane[n_active] = i;
+            n_active++;
+        }
+        if (n_active == 0 || fatal) break;
+
+        char err[256];
+        if (ds4_session_eval_batch(step_sessions, step_tokens, n_active,
+                                   err, sizeof(err)) != 0) {
+            fprintf(stderr, "ds4-eval: batched decode failed: %s\n", err);
+            fatal = true;
+            break;
+        }
+
+        for (uint32_t a = 0; a < n_active; a++) {
+            eval_batch_lane *lane = &lanes[step_lane[a]];
+            size_t len = 0;
+            char *text = ds4_token_text(engine, lane->last_token, &len);
+            buf_append(&lane->raw, text, len);
+            free(text);
+            lane->generated++;
+            if (lane->in_think && lane->raw.v && strstr(lane->raw.v, "</think>")) {
+                lane->in_think = false;
+                if (lane->think_close.kind == EVAL_THINK_CLOSE_NONE) {
+                    lane->think_close.kind = EVAL_THINK_CLOSE_NATURAL;
+                    lane->think_close.token_index = lane->generated;
+                    lane->think_close.remaining_budget =
+                        lane->generation_limit - lane->generated + 1;
+                    lane->think_close.rank = 0;
+                }
+            }
+            if (lane->generated >= lane->generation_limit) {
+                eval_batch_lane_retire(lane, cfg, ui, trace, use_plain_color);
+                eval_batch_lane_reset(lane);
+                continue;
+            }
+            int token = eval_batch_lane_next_token(lane, cfg, &close_toks);
+            if (token == eos) {
+                eval_batch_lane_retire(lane, cfg, ui, trace, use_plain_color);
+                eval_batch_lane_reset(lane);
+                continue;
+            }
+            lane->last_token = token;
+        }
+    }
+
+    for (int i = 0; i < nlanes; i++) {
+        if (lanes[i].idx >= 0) eval_batch_lane_reset(&lanes[i]);
+    }
+    free(lanes);
+    ds4_tokens_free(&close_toks);
+    if (fatal) rc = 1;
+    return rc;
+}
+
 static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
                                     const eval_config *cfg, eval_ui *ui,
                                     FILE *trace, int idx, uint64_t *rng) {
@@ -4205,9 +4521,24 @@ int main(int argc, char **argv) {
     trace_write_header(trace, &cfg, ds4_engine_model_name(engine), ncases, max_prompt_tokens);
     log_context_memory(cfg.backend, cfg.ctx_size, cfg.prefill_chunk);
 
-    ds4_session *session = NULL;
-    if (ds4_session_create(&session, engine, cfg.ctx_size) != 0) {
-        fprintf(stderr, "ds4-eval: failed to create session\n");
+    ds4_session *batch_sessions[8] = {0};
+    const int n_batch_sessions = cfg.batch > 1 ? cfg.batch : 1;
+    for (int i = 0; i < n_batch_sessions; i++) {
+        if (ds4_session_create(&batch_sessions[i], engine, cfg.ctx_size) != 0) {
+            fprintf(stderr, "ds4-eval: failed to create session %d\n", i);
+            for (int k = 0; k < i; k++) ds4_session_free(batch_sessions[k]);
+            if (trace) fclose(trace);
+            ds4_engine_close(engine);
+            free(case_sequence);
+            return 1;
+        }
+    }
+    ds4_session *session = batch_sessions[0];
+    if (cfg.batch > 1 && !ds4_engine_decode_batch_supported(engine)) {
+        fprintf(stderr,
+                "ds4-eval: --batch requires non-streaming Metal, Q8 output "
+                "head, MTP off, power 100, and diagnostics off\n");
+        for (int i = 0; i < n_batch_sessions; i++) ds4_session_free(batch_sessions[i]);
         if (trace) fclose(trace);
         ds4_engine_close(engine);
         free(case_sequence);
@@ -4216,7 +4547,7 @@ int main(int argc, char **argv) {
     if (cfg.dist.role == DS4_DISTRIBUTED_COORDINATOR &&
         wait_distributed_route(session) != 0)
     {
-        ds4_session_free(session);
+        for (int i = 0; i < n_batch_sessions; i++) ds4_session_free(batch_sessions[i]);
         if (trace) fclose(trace);
         ds4_engine_close(engine);
         free(case_sequence);
@@ -4231,6 +4562,11 @@ int main(int argc, char **argv) {
     int rc = 0;
     int next = 0;
     int sequence_pos = 0;
+    if (cfg.batch > 1) {
+        rc = run_batched_cases(engine, batch_sessions, &cfg, &ui, trace,
+                               case_sequence, case_sequence_len);
+        next = -1; /* skip the singleton loop below */
+    }
     while (next >= 0) {
         if (case_sequence_len > 0) {
             if (sequence_pos >= case_sequence_len) break;
@@ -4304,7 +4640,7 @@ int main(int argc, char **argv) {
     }
 
     tui_free(&ui);
-    ds4_session_free(session);
+    for (int i = 0; i < n_batch_sessions; i++) ds4_session_free(batch_sessions[i]);
     ds4_engine_close(engine);
     if (trace) fclose(trace);
     free(case_sequence);
