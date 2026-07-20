@@ -3865,8 +3865,10 @@ static int run_batched_cases(ds4_engine *engine, ds4_session **sessions,
     int sequence_pos = 0;
     int next_case = 0;
     bool fatal = false;
+    tui_run_clock_start(ui); /* feeds the report runtime line, as in B=1 */
 
     for (;;) {
+        tui_run_clock_tick(ui);
         /* Fill empty lanes from the pending set, in case order. */
         for (int i = 0; i < nlanes && !fatal; i++) {
             while (lanes[i].idx < 0) {
@@ -3943,6 +3945,7 @@ static int run_batched_cases(ds4_engine *engine, ds4_session **sessions,
     }
     free(lanes);
     ds4_tokens_free(&close_toks);
+    tui_run_clock_stop(ui);
     if (fatal) rc = 1;
     return rc;
 }

@@ -142,6 +142,15 @@ from timing runs, and record hardware and thermal conditions for timing.
   regression checks should use the paired per-question outcomes from the
   stored trace, not the aggregate. Cases 1-4 of the stored trace reproduce
   the q1-q4 gate table exactly (per-case RNG cross-check).
+- Tier-4 batched eval VALIDATED 2026-07-19: `ds4-eval --batch 8` over all
+  92 cases is **byte-identical per case** to the tier-3 B=1 trace
+  (`tests/compare_eval_traces.py`, 92/92 EXACT), same 67/92 score by
+  construction. Wall 3h17m vs B=1 4h14m = **1.29x** aggregate on the real
+  workload (32.0 vs 24.9 tok/s over 379,791 identical generated tokens),
+  beating the 1.26x balanced-synthetic engine number despite lane churn,
+  serial admission prefills, and a two-lane straggler tail. Re-run the
+  batch-vs-B=1 compare after any batching-path change; it is the
+  downstream batching gate.
 - The 32k continuous-batching regime remains deferred; it is not a blocker for
   the current Metal development gate.  Record that deferral explicitly rather
   than implying it was run.
