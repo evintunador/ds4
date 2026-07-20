@@ -10467,6 +10467,12 @@ typedef struct {
      * layer compression ratio instead of pessimistically using the ratio-4 cap
      * for every ratio-128 layer. */
     uint32_t layer_comp_cap[DS4_MAX_LAYER];
+    /* Rows physically allocated per layer for the attention/indexer compressed
+     * caches.  layer_comp_cap is the logical maximum (full ctx); this grows
+     * lazily toward it (see metal_graph_grow_comp) so an idle/short session slot
+     * does not dirty the full-ctx GPU comp footprint up front.  Mirrors the CPU
+     * comp_alloc split from a06f232. */
+    uint32_t layer_comp_alloc[DS4_MAX_LAYER];
     uint32_t attn_comp_stage_cap;
 
     /* Per-layer work tensors.  They are reused in place by every layer instead
@@ -11113,9 +11119,15 @@ static bool metal_graph_alloc_raw_cap(
         const uint32_t ratio = ds4_layer_compress_ratio(il);
         if (ratio == 0) {
             g->layer_comp_cap[il] = 0;
+            g->layer_comp_alloc[il] = 0;
         } else {
             g->layer_comp_cap[il] = ctx_size / ratio + 2u;
             if (g->layer_comp_cap[il] < 2u) g->layer_comp_cap[il] = 2u;
+            /* Seed a small physical allocation and grow lazily toward the cap as
+             * the conversation actually extends (metal_graph_grow_comp). */
+            g->layer_comp_alloc[il] =
+                g->layer_comp_cap[il] < DS4_KV_COMP_INITIAL_ROWS
+                    ? g->layer_comp_cap[il] : DS4_KV_COMP_INITIAL_ROWS;
         }
     }
 
@@ -11186,7 +11198,7 @@ static bool metal_graph_alloc_raw_cap(
             const uint64_t attn_rows = (uint64_t)coff * ratio;
             g->layer_attn_comp_cache[il] = metal_graph_alloc_kv_cache_tensor(
                     managed_kv_cache,
-                    (uint64_t)g->layer_comp_cap[il] * DS4_N_HEAD_DIM *
+                    (uint64_t)g->layer_comp_alloc[il] * DS4_N_HEAD_DIM *
                     (DS4_GPU_ATTN_COMP_CACHE_F16 ? sizeof(uint16_t) : sizeof(float)));
             g->layer_attn_state_kv[il] = ds4_gpu_tensor_alloc(attn_width * attn_rows * sizeof(float));
             g->layer_attn_state_score[il] = ds4_gpu_tensor_alloc(attn_width * attn_rows * sizeof(float));
@@ -11210,7 +11222,7 @@ static bool metal_graph_alloc_raw_cap(
                 const uint64_t index_rows = (uint64_t)coff * ratio;
                 g->layer_index_comp_cache[il] = metal_graph_alloc_kv_cache_tensor(
                         managed_kv_cache,
-                        (uint64_t)g->layer_comp_cap[il] * DS4_N_INDEXER_HEAD_DIM * sizeof(float));
+                        (uint64_t)g->layer_comp_alloc[il] * DS4_N_INDEXER_HEAD_DIM * sizeof(float));
                 g->layer_index_state_kv[il] = ds4_gpu_tensor_alloc(index_width * index_rows * sizeof(float));
                 g->layer_index_state_score[il] = ds4_gpu_tensor_alloc(index_width * index_rows * sizeof(float));
                 if (enable_mtp) {
@@ -13606,6 +13618,120 @@ static uint64_t metal_graph_attn_comp_cache_row_bytes(void) {
 
 static uint32_t metal_graph_attn_comp_cache_is_f16(void) {
     return DS4_GPU_ATTN_COMP_CACHE_F16 ? 1u : 0u;
+}
+
+/* Grow the per-layer GPU compressed caches so every layer with a comp cache can
+ * physically hold at least need_rows[il] rows.  The caches are seeded small
+ * (DS4_KV_COMP_INITIAL_ROWS) and doubled geometrically, capped at
+ * layer_comp_cap, so a session slot only dirties GPU comp pages up to its actual
+ * conversation length.  This mirrors the CPU kv_cache_grow_comp (a06f232); the
+ * only structural difference is that the GPU tensor primitive has no realloc, so
+ * a grow is alloc-new + copy-the-live-prefix + free-old + repoint.
+ *
+ * MUST be called at a GPU-synchronized point with NO active command batch: the
+ * old buffers are freed here, so nothing still in flight may reference them, and
+ * ds4_gpu_tensor_copy needs its own batch.  We synchronize, open a short-lived
+ * batch for the device-to-device copies, and wait (end_commands) before freeing.
+ * Every comp writer (decode, prefill, restore) pre-grows through this at its own
+ * synchronized boundary BEFORE opening the store batch, so the moved buffers are
+ * always picked up fresh by the subsequent stores and reads. */
+static bool metal_graph_grow_comp(ds4_gpu_graph *g, const uint32_t *need_rows) {
+    ds4_gpu_tensor *new_attn[DS4_MAX_LAYER];
+    ds4_gpu_tensor *new_index[DS4_MAX_LAYER];
+    uint32_t new_alloc[DS4_MAX_LAYER];
+    bool any = false;
+    bool ok = true;
+
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        new_attn[il] = NULL;
+        new_index[il] = NULL;
+        new_alloc[il] = g->layer_comp_alloc[il];
+    }
+
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        if (g->layer_attn_comp_cache[il] == NULL) continue;  /* ratio-0: no comp cache */
+        const uint32_t cap = g->layer_comp_cap[il];
+        uint32_t need = need_rows[il];
+        if (need > cap) need = cap;
+        if (need <= g->layer_comp_alloc[il]) continue;
+
+        uint32_t na = g->layer_comp_alloc[il] ? g->layer_comp_alloc[il]
+                                              : DS4_KV_COMP_INITIAL_ROWS;
+        while (na < need) {
+            if (na > cap - na) { na = cap; break; }
+            na *= 2u;
+        }
+        if (na > cap) na = cap;
+        if (na <= g->layer_comp_alloc[il]) continue;
+
+        new_attn[il] = ds4_gpu_tensor_alloc(
+                (uint64_t)na * metal_graph_attn_comp_cache_row_bytes());
+        if (!new_attn[il]) { ok = false; goto done; }
+        if (g->layer_index_comp_cache[il]) {
+            new_index[il] = ds4_gpu_tensor_alloc(
+                    (uint64_t)na * DS4_N_INDEXER_HEAD_DIM * sizeof(float));
+            if (!new_index[il]) { ok = false; goto done; }
+        }
+        new_alloc[il] = na;
+        any = true;
+    }
+
+    if (!any) return true;
+
+    if (ds4_gpu_synchronize() == 0) { ok = false; goto done; }
+    if (ds4_gpu_begin_commands() == 0) { ok = false; goto done; }
+    for (uint32_t il = 0; ok && il < DS4_N_LAYER; il++) {
+        if (!new_attn[il]) continue;
+        if (g->layer_n_comp[il] != 0) {
+            ok = ds4_gpu_tensor_copy(
+                    new_attn[il], 0,
+                    g->layer_attn_comp_cache[il], 0,
+                    (uint64_t)g->layer_n_comp[il] *
+                        metal_graph_attn_comp_cache_row_bytes()) != 0;
+        }
+        if (ok && new_index[il] && g->layer_n_index_comp[il] != 0) {
+            ok = ds4_gpu_tensor_copy(
+                    new_index[il], 0,
+                    g->layer_index_comp_cache[il], 0,
+                    (uint64_t)g->layer_n_index_comp[il] *
+                        DS4_N_INDEXER_HEAD_DIM * sizeof(float)) != 0;
+        }
+    }
+    /* end_commands commits AND waits, so the copies are complete (and the old
+     * buffers quiesced) before we free them below. */
+    if (ds4_gpu_end_commands() == 0) ok = false;
+
+done:
+    if (!ok) {
+        for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+            ds4_gpu_tensor_free(new_attn[il]);
+            ds4_gpu_tensor_free(new_index[il]);
+        }
+        return false;
+    }
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        if (!new_attn[il]) continue;
+        ds4_gpu_tensor_free(g->layer_attn_comp_cache[il]);
+        g->layer_attn_comp_cache[il] = new_attn[il];
+        if (new_index[il]) {
+            ds4_gpu_tensor_free(g->layer_index_comp_cache[il]);
+            g->layer_index_comp_cache[il] = new_index[il];
+        }
+        g->layer_comp_alloc[il] = new_alloc[il];
+    }
+    return true;
+}
+
+/* Pre-grow one graph's comp caches for a single decode step: each ratio!=0 layer
+ * appends at most one attention row (and, for ratio-4, one indexer row). */
+static bool metal_graph_grow_comp_decode(ds4_gpu_graph *g) {
+    uint32_t need[DS4_MAX_LAYER];
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        const uint32_t a = g->layer_n_comp[il];
+        const uint32_t b = g->layer_n_index_comp[il];
+        need[il] = (a > b ? a : b) + 1u;
+    }
+    return metal_graph_grow_comp(g, need);
 }
 
 static bool metal_graph_store_attn_comp_stage(
@@ -19728,6 +19854,11 @@ static bool metal_graph_eval_token_raw_swa(
         int                    token,
         uint32_t               pos,
         float                 *logits) {
+    /* Pre-grow the compressed caches (this decode token appends at most one row
+     * per layer) at this synchronized boundary before any store batch opens.
+     * Covers both the streaming and non-streaming paths below, and the
+     * token-by-token prefill that also funnels through this function. */
+    if (g && !metal_graph_grow_comp_decode(g)) return false;
     if (g && g->ssd_streaming) {
         return metal_graph_eval_token_raw_swa_streaming(g, model, weights, token, pos, logits);
     }
@@ -19789,6 +19920,14 @@ static bool metal_graph_eval_batch_to_output_norm(
     const uint64_t attn_out_row_bytes = (uint64_t)DS4_N_EMBD * sizeof(float);
     const uint64_t shared_dim = weights->layer[0].ffn_gate_shexp->dim[1];
     const uint64_t ffn_row_bytes = (uint64_t)DS4_N_EMBD * sizeof(float);
+
+    /* Continuous-batching decode: each lane's per-slot comp caches can each
+     * append one row this step.  Pre-grow every lane at this synchronized
+     * boundary before the shared store batch opens (this is the path whose
+     * full-ctx per-slot comp footprint tripped the batching watchdog). */
+    for (uint32_t lane = 0; lane < n_lanes; lane++) {
+        if (!metal_graph_grow_comp_decode(graphs[lane])) return false;
+    }
 
     bool ok = ds4_gpu_begin_commands() != 0;
     for (uint32_t lane = 0; ok && lane < n_lanes; lane++) {
@@ -20371,6 +20510,8 @@ static bool metal_graph_eval_token_raw_swa_top(
         float                 *logits) {
     if (!top_id) return false;
 
+    /* Full decode over all layers below; pre-grow comp caches first. */
+    if (!metal_graph_grow_comp_decode(g)) return false;
     bool ok = ds4_gpu_begin_commands() != 0;
     if (ok) ok = metal_graph_encode_token_raw_swa(g, model, weights,
                                                   token, pos, true, true);
@@ -20414,6 +20555,9 @@ static bool metal_graph_eval_mtp_draft_from_hc(
 
     ds4_gpu_tensor *saved_cur = g->cur_hc;
     ds4_gpu_tensor *saved_after = g->after_ffn_hc;
+    /* The MTP block decodes through metal_graph_encode_decode_layer, which can
+     * append a compressed row for its layer; pre-grow before opening the batch. */
+    if (!metal_graph_grow_comp_decode(g)) return false;
     bool ok = ds4_gpu_begin_commands() != 0;
     if (ok) ok = ds4_gpu_embed_token_hc_tensor(g->mtp_embed,
                                                   base_model->map,
@@ -20809,6 +20953,20 @@ static bool metal_graph_prefill_layer_major(
 #endif
 
     if (!metal_graph_warmup_prefill_kernels(g, model, weights, n_tokens)) return false;
+
+    /* Pre-grow the compressed caches to what this chunk can reach before any
+     * store batch opens (warmup above ends synchronized).  A ratio-r layer holds
+     * at most floor((start+n_tokens)/r) compressed rows after the chunk; the +2
+     * matches the comp_cap headroom and is itself bounded by the cap in the grow. */
+    {
+        uint32_t need[DS4_MAX_LAYER];
+        const uint32_t upto = start + n_tokens;
+        for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+            const uint32_t ratio = ds4_layer_compress_ratio(il);
+            need[il] = ratio ? upto / ratio + 2u : 0u;
+        }
+        if (!metal_graph_grow_comp(g, need)) return false;
+    }
 
     const bool split_profile = getenv("DS4_METAL_GRAPH_PREFILL_SPLIT_PROFILE") != NULL;
     /*
@@ -24385,6 +24543,24 @@ int ds4_session_load_layer_payload(ds4_session *s, FILE *fp,
     s->mtp_draft_valid = false;
     g->mtp_n_raw = 0;
 
+    /* Grow the lazily-sized comp caches for the restored layer range before the
+     * bulk writes (counts validated <= layer_comp_cap above); untouched layers
+     * keep their current allocation. */
+    {
+        uint32_t need[DS4_MAX_LAYER];
+        for (uint32_t il = 0; il < DS4_N_LAYER; il++) need[il] = 0;
+        for (uint32_t i = 0; i < n_layers; i++) {
+            const uint32_t il = layer_start + i;
+            need[il] = n_comp[i] > n_index_comp[i] ? n_comp[i] : n_index_comp[i];
+        }
+        if (!metal_graph_grow_comp(g, need)) {
+            free(n_comp);
+            free(n_index_comp);
+            payload_set_err(err, errlen, "failed to grow compressed KV cache for shard restore");
+            return 1;
+        }
+    }
+
     uint8_t *buf = xmalloc(DS4_SESSION_IO_CHUNK);
     int rc = 0;
     for (uint32_t i = 0; rc == 0 && i < n_layers; i++) {
@@ -25205,6 +25381,21 @@ int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, c
     s->checkpoint_valid = false;
     s->mtp_draft_valid = false;
     g->mtp_n_raw = 0;
+
+    /* Grow the lazily-sized comp caches to fit the restored rows before the bulk
+     * writes below (counts validated <= layer_comp_cap above).  We are at a
+     * synchronized point here (ds4_gpu_synchronize just ran). */
+    {
+        uint32_t need[DS4_MAX_LAYER];
+        for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+            need[il] = n_comp[il] > n_index_comp[il] ? n_comp[il] : n_index_comp[il];
+        }
+        if (!metal_graph_grow_comp(g, need)) {
+            token_vec_free(&new_checkpoint);
+            payload_set_err(err, errlen, "failed to grow compressed KV cache for restore");
+            return 1;
+        }
+    }
 
     uint8_t *buf = xmalloc(DS4_SESSION_IO_CHUNK);
     int rc = 0;
