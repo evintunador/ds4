@@ -20,3 +20,5 @@ tests/batch-fixtures/lanes*/
 ds4_batch_parity
 ds4_batch_eval
 tests/eval-ci/
+ds4_agent_test
+tests/test_q4k_dot
