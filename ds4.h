@@ -277,6 +277,13 @@ void ds4_session_rewind(ds4_session *s, int pos);
 int ds4_session_pos(ds4_session *s);
 int ds4_session_ctx(ds4_session *s);
 int ds4_session_prefill_cap(ds4_session *s);
+/* Live compressed-KV allocation accounting for one session, in bytes, summed
+ * over whichever backend caches the session owns (CPU arrays or GPU graph
+ * tensors).  alloc is the lazy-grow high-water mark; cap is the full-ctx
+ * ceiling.  Advisory telemetry: counters may be mid-update on the evaluating
+ * thread, so values are a snapshot, not a synchronization point. */
+void ds4_session_comp_bytes(ds4_session *s, uint64_t *alloc_out,
+                            uint64_t *cap_out);
 int ds4_engine_routed_quant_bits(ds4_engine *e);
 bool ds4_engine_has_output_head(ds4_engine *e);
 bool ds4_engine_has_mtp(ds4_engine *e);

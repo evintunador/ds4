@@ -29123,3 +29123,38 @@ int ds4_session_ctx(ds4_session *s) {
 int ds4_session_prefill_cap(ds4_session *s) {
     return s ? (int)s->prefill_cap : 0;
 }
+
+void ds4_session_comp_bytes(ds4_session *s, uint64_t *alloc_out,
+                            uint64_t *cap_out) {
+    uint64_t alloc = 0, cap = 0;
+    if (alloc_out) *alloc_out = 0;
+    if (cap_out) *cap_out = 0;
+    if (!s) return;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        const ds4_layer_cache *c = &s->cpu_cache.layer[il];
+        if (!c->attn_comp_kv) continue;  /* ratio-0 layer or graph backend */
+        alloc += (uint64_t)c->comp_alloc * DS4_N_HEAD_DIM * sizeof(float);
+        cap += (uint64_t)c->comp_cap * DS4_N_HEAD_DIM * sizeof(float);
+        if (c->index_comp_kv) {
+            alloc += (uint64_t)c->comp_alloc * DS4_N_INDEXER_HEAD_DIM * sizeof(float);
+            cap += (uint64_t)c->comp_cap * DS4_N_INDEXER_HEAD_DIM * sizeof(float);
+        }
+    }
+#ifndef DS4_NO_GPU
+    const ds4_gpu_graph *g = &s->graph;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        if (!g->layer_attn_comp_cache[il]) continue;
+        const uint64_t row = metal_graph_attn_comp_cache_row_bytes();
+        alloc += (uint64_t)g->layer_comp_alloc[il] * row;
+        cap += (uint64_t)g->layer_comp_cap[il] * row;
+        if (g->layer_index_comp_cache[il]) {
+            alloc += (uint64_t)g->layer_comp_alloc[il] *
+                     DS4_N_INDEXER_HEAD_DIM * sizeof(float);
+            cap += (uint64_t)g->layer_comp_cap[il] *
+                   DS4_N_INDEXER_HEAD_DIM * sizeof(float);
+        }
+    }
+#endif
+    if (alloc_out) *alloc_out = alloc;
+    if (cap_out) *cap_out = cap;
+}

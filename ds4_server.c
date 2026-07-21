@@ -38,6 +38,9 @@
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>   /* task_info: live dirty footprint for /v1/slots */
+#endif
 
 static volatile sig_atomic_t g_stop_requested = 0;
 static volatile sig_atomic_t g_listen_fd = -1;
@@ -11804,6 +11807,63 @@ static bool send_models(server *s, int fd) {
     return ok;
 }
 
+/* GET /v1/slots: read-only admission telemetry for a fronting scheduler
+ * (the gateway's dynamic batch-vs-context policy).  Reports per-slot
+ * conversation depth and live compressed-KV allocation plus the process's
+ * dirty physical footprint, so the gateway can budget lane admission against
+ * its watchdog allowance.  Slot metadata is scanned under tool_mu like the
+ * other parse-time readers; depth/alloc counters may be mid-update on the
+ * worker thread, which is acceptable for advisory telemetry — this handler
+ * must never block the worker.  Token counts only; conversation content is
+ * never included. */
+static uint64_t server_phys_footprint_bytes(void) {
+#if defined(__APPLE__)
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info,
+                  &count) == KERN_SUCCESS) {
+        return (uint64_t)info.phys_footprint;
+    }
+#endif
+    return 0;  /* unavailable on this platform; clients treat 0 as unknown */
+}
+
+static bool send_slots(server *s, int fd) {
+    const bool batching = ds4_engine_decode_batch_supported(s->engine);
+    buf b = {0};
+    buf_printf(&b, "{\"object\":\"ds4.slots\",\"sessions\":%d,\"ctx\":%d,"
+                   "\"batching\":%s,\"lane_cap\":%d,"
+                   "\"phys_footprint_bytes\":%llu,\"slots\":[",
+               s->nslots, s->ctx_size, batching ? "true" : "false",
+               generation_worker_capacity(batching, s->nslots),
+               (unsigned long long)server_phys_footprint_bytes());
+    pthread_mutex_lock(&s->tool_mu);
+    for (int i = 0; i < s->nslots; i++) {
+        session_slot *sl = &s->slots[i];
+        uint64_t alloc = 0, cap = 0;
+        int pos = 0, ctx = s->ctx_size;
+        if (sl->session) {
+            pos = ds4_session_pos(sl->session);
+            ctx = ds4_session_ctx(sl->session);
+            ds4_session_comp_bytes(sl->session, &alloc, &cap);
+        }
+        buf_printf(&b, "%s{\"id\":%d,\"created\":%s,\"reserved\":%s,"
+                       "\"pos\":%d,\"ctx_size\":%d,\"comp_alloc_bytes\":%llu,"
+                       "\"comp_cap_bytes\":%llu,\"last_used\":%llu}",
+                   i ? "," : "", i,
+                   sl->session ? "true" : "false",
+                   sl->reserved ? "true" : "false",
+                   pos, ctx,
+                   (unsigned long long)alloc, (unsigned long long)cap,
+                   (unsigned long long)sl->last_used);
+    }
+    pthread_mutex_unlock(&s->tool_mu);
+    buf_puts(&b, "]}\n");
+    bool ok = http_response(fd, s->enable_cors, 200, "application/json", b.ptr);
+    buf_free(&b);
+    return ok;
+}
+
 static void client_done(server *s) {
     pthread_mutex_lock(&s->mu);
     if (s->clients > 0) s->clients--;
@@ -11843,6 +11903,11 @@ static void *client_main(void *arg) {
         server_model_alias_known(hr.path + model_path_prefix_len))
     {
         send_model(s, fd, hr.path + model_path_prefix_len);
+        http_request_free(&hr);
+        goto done;
+    }
+    if (!strcmp(hr.method, "GET") && !strcmp(hr.path, "/v1/slots")) {
+        send_slots(s, fd);
         http_request_free(&hr);
         goto done;
     }
@@ -12798,6 +12863,48 @@ static void test_context_length_error_uses_protocol_standard_shape(void) {
         close(sv[1]);
     }
     request_free(&a);
+}
+
+static void test_slots_endpoint_reports_admission_telemetry(void) {
+    server s;
+    memset(&s, 0, sizeof(s));
+    session_slot slots[2];
+    memset(slots, 0, sizeof(slots));
+    s.slots = slots;
+    s.nslots = 2;
+    s.ctx_size = 4096;
+    slots[1].reserved = true;
+    slots[1].last_used = 7;
+    pthread_mutex_init(&s.tool_mu, NULL);
+
+    int sv[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    if (sv[0] >= 0 && sv[1] >= 0) {
+        TEST_ASSERT(send_slots(&s, sv[0]));
+        shutdown(sv[0], SHUT_WR);
+        char *out = read_socket_text(sv[1]);
+        TEST_ASSERT(strstr(out, "HTTP/1.1 200 OK") != NULL);
+        TEST_ASSERT(strstr(out, "\"object\":\"ds4.slots\"") != NULL);
+        TEST_ASSERT(strstr(out, "\"sessions\":2") != NULL);
+        TEST_ASSERT(strstr(out, "\"ctx\":4096") != NULL);
+        /* NULL engine: the batch predicate is NULL-safe and reports false,
+         * which callers must read as "serial only". */
+        TEST_ASSERT(strstr(out, "\"batching\":false") != NULL);
+        TEST_ASSERT(strstr(out, "\"lane_cap\":1") != NULL);
+        TEST_ASSERT(strstr(out, "\"phys_footprint_bytes\":") != NULL);
+#ifdef __APPLE__
+        TEST_ASSERT(strstr(out, "\"phys_footprint_bytes\":0,") == NULL);
+#endif
+        TEST_ASSERT(strstr(out, "\"id\":0,\"created\":false,\"reserved\":false,"
+                                "\"pos\":0,\"ctx_size\":4096,"
+                                "\"comp_alloc_bytes\":0") != NULL);
+        TEST_ASSERT(strstr(out, "\"id\":1,\"created\":false,\"reserved\":true,") != NULL);
+        TEST_ASSERT(strstr(out, "\"last_used\":7") != NULL);
+        free(out);
+        close(sv[0]);
+        close(sv[1]);
+    }
+    pthread_mutex_destroy(&s.tool_mu);
 }
 
 static void test_cors_headers_are_opt_in(void) {
@@ -16392,6 +16499,7 @@ static void ds4_server_unit_tests_run(void) {
     test_openai_tool_args_preserve_call_order();
     test_anthropic_thinking_and_tool_args_preserve_call_order();
     test_context_length_error_uses_protocol_standard_shape();
+    test_slots_endpoint_reports_admission_telemetry();
     test_cors_headers_are_opt_in();
     test_cors_preflight_response_is_no_content();
     test_cors_sse_headers();
