@@ -10474,6 +10474,10 @@ typedef struct {
      * comp_alloc split from a06f232. */
     uint32_t layer_comp_alloc[DS4_MAX_LAYER];
     uint32_t attn_comp_stage_cap;
+    /* True while this graph holds a reference on the process-shared prefill
+     * indexer-score workspace (see g_prefill_scratch).  Guards against the
+     * double metal_graph_free an init failure produces. */
+    bool prefill_scratch_ref;
 
     /* Per-layer work tensors.  They are reused in place by every layer instead
      * of allocating a generic graph arena.  This is why the code is verbose but
@@ -10658,50 +10662,429 @@ static void graph_power_note_decode_token(ds4_gpu_graph *g, double elapsed_sec) 
     graph_power_sleep(g->decode_token_avg_sec, g->power_percent);
 }
 
+/*
+ * Process-shared prefill indexer-score workspace.
+ *
+ * Bulk prefill scoring (metal_graph_encode_layer_attention_batch) needs an
+ * n_comp x n_tokens float score matrix whose worst case is comp_cap *
+ * prefill_cap — 2 GiB at --ctx 524288.  Sizing that per ds4_gpu_graph made
+ * every session slot pay it at alloc time (Metal StorageModeShared counts as
+ * dirty footprint even before first write): the measured 17GB fixed floor at
+ * 512k/4 was almost entirely 4GB/slot of indexer_scores + comp_mask.
+ *
+ * Prefill is strictly serial — ds4_server has ONE worker thread that
+ * prepares lanes sequentially, and every multi-token driver's command
+ * batches end with a full wait — so one process-wide workspace is safe for
+ * any number of session slots.  Decode-shaped users must NOT touch it: the
+ * continuous-batching decode encodes all lanes into one command batch, so
+ * concurrent per-lane writes go to the per-graph comp_cap x 1
+ * g->indexer_scores / g->comp_mask instead (one token per step needs only
+ * one score row).
+ *
+ * Grown lazily like the comp caches (b1c8fc1), but simpler: scratch contents
+ * never outlive a command batch, so growth is quiesce + free + realloc with
+ * NO copy-live-prefix step.  metal_graph_prefill_scratch_reserve() may
+ * therefore only run at a point with no active command batch — callers are
+ * the multi-token drivers, before their ds4_gpu_begin_commands.  Refcounted
+ * by live graphs under a mutex; the buffer itself is only ever used by the
+ * single eval thread (same contract as session slots in ds4_server.c).
+ */
+#define DS4_PREFILL_SCRATCH_INITIAL_ELEMS (1u << 20) /* 4 MiB of floats */
+
+static struct {
+    ds4_gpu_tensor *scores;
+    uint64_t        cap_elems;
+    uint32_t        refs;
+} g_prefill_scratch = {NULL, 0, 0};
+
+static pthread_mutex_t g_prefill_scratch_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* Forward declarations: the registry entries below also carry the shared
+ * prefill work-tensor pool (defined after the scratch workspace). */
+static void metal_graph_prefill_pool_register(ds4_gpu_graph *g);
+static void metal_graph_prefill_pool_unregister(ds4_gpu_graph *g);
+static bool metal_graph_prefill_pool_registry_full(void);
+static void metal_graph_prefill_pool_drop(void);
+
+static bool metal_graph_prefill_scratch_retain(ds4_gpu_graph *g) {
+    pthread_mutex_lock(&g_prefill_scratch_mu);
+    if (metal_graph_prefill_pool_registry_full()) {
+        pthread_mutex_unlock(&g_prefill_scratch_mu);
+        fprintf(stderr, "ds4: too many live Metal graphs for the prefill pool registry\n");
+        return false;
+    }
+    g_prefill_scratch.refs++;
+    metal_graph_prefill_pool_register(g);
+    pthread_mutex_unlock(&g_prefill_scratch_mu);
+    g->prefill_scratch_ref = true;
+    return true;
+}
+
+static void metal_graph_prefill_scratch_release(ds4_gpu_graph *g) {
+    if (!g->prefill_scratch_ref) return;
+    g->prefill_scratch_ref = false;
+    pthread_mutex_lock(&g_prefill_scratch_mu);
+    metal_graph_prefill_pool_unregister(g);
+    if (g_prefill_scratch.refs != 0 && --g_prefill_scratch.refs == 0) {
+        /* Last graph is gone.  Like the rest of metal_graph_free this trusts
+         * the caller to tear down with no eval in flight. */
+        ds4_gpu_tensor_free(g_prefill_scratch.scores);
+        g_prefill_scratch.scores = NULL;
+        g_prefill_scratch.cap_elems = 0;
+        metal_graph_prefill_pool_drop();
+    }
+    pthread_mutex_unlock(&g_prefill_scratch_mu);
+}
+
+/* Fetch the shared bulk-score buffer, or NULL if the driver failed to
+ * reserve enough rows for this use (callers must treat NULL as a failed
+ * eval, never fall back to a smaller buffer — that would corrupt scores). */
+static ds4_gpu_tensor *metal_graph_prefill_scratch_scores(uint64_t need_elems) {
+    if (!g_prefill_scratch.scores || need_elems > g_prefill_scratch.cap_elems) {
+        fprintf(stderr,
+                "ds4: prefill indexer scratch under-reserved (need %llu elems, have %llu)\n",
+                (unsigned long long)need_elems,
+                (unsigned long long)g_prefill_scratch.cap_elems);
+        return NULL;
+    }
+    return g_prefill_scratch.scores;
+}
+
+/* Ensure the shared workspace can score one prefill chunk ending at
+ * pos0 + n_tokens.  Only ratio-4 layers run indexer scoring, and after the
+ * chunk such a layer holds at most (pos0 + n_tokens)/4 + 2 compressed rows
+ * (bounded by comp_cap, which derives from the same min ratio). */
+static bool metal_graph_prefill_scratch_reserve(const ds4_gpu_graph *g,
+                                                uint32_t pos0,
+                                                uint32_t n_tokens) {
+    uint64_t rows = (uint64_t)pos0 + n_tokens;
+    rows = rows / 4u + 2u;
+    if (rows > g->comp_cap) rows = g->comp_cap;
+    const uint64_t need = rows * n_tokens;
+    if (need <= g_prefill_scratch.cap_elems) return true;
+
+    uint64_t na = g_prefill_scratch.cap_elems ? g_prefill_scratch.cap_elems
+                                              : DS4_PREFILL_SCRATCH_INITIAL_ELEMS;
+    while (na < need) na *= 2u;
+
+    /* No copy: scratch never carries data across command batches.  But the
+     * last committed batch may still reference the old buffer, so quiesce
+     * before freeing (same discipline as metal_graph_grow_comp). */
+    if (ds4_gpu_synchronize() == 0) return false;
+    ds4_gpu_tensor_free(g_prefill_scratch.scores);
+    g_prefill_scratch.scores = NULL;
+    g_prefill_scratch.cap_elems = 0;
+    ds4_gpu_tensor *t = ds4_gpu_tensor_alloc(na * sizeof(float));
+    if (!t) {
+        fprintf(stderr,
+                "ds4: failed to grow prefill indexer scratch to %llu elems\n",
+                (unsigned long long)na);
+        return false;
+    }
+    g_prefill_scratch.scores = t;
+    g_prefill_scratch.cap_elems = na;
+    return true;
+}
+
+/*
+ * Process-shared prefill work-tensor pool (the batch_* family).
+ *
+ * Measured 2026-07-21 on the live 512k/4 deploy: the ~17GB "fixed floor" was
+ * NOT indexer_scores/comp_mask (those are never even bound for sub-2048-token
+ * requests, so they were never resident) — it was the ~39 batch_* prefill
+ * work tensors, ~4.15 GiB per graph at prefill_cap 4096 (batch_q/batch_heads
+ * 512 MiB each, four hc-width tensors at 256 MiB, routed-expert scratch
+ * 192-384 MiB, ...).  Metal makes a buffer resident when a command batch
+ * binds it, at ALLOCATION size, regardless of writes — so every session slot
+ * paid the full family the first time it prefilled anything.
+ *
+ * Every batch_* consumer is prefill-shaped and serial (audited 2026-07-21:
+ * encode_layer_attention_batch / encode_layer_ffn_batch / encode_layer_batch,
+ * encode_output_head_batch, prefill_layer_major, verify_suffix_tops,
+ * verify_decode2_exact, eval_layer_slice, imatrix, warmup, streaming seed
+ * paths — all driven by the ONE worker thread, never two graphs in flight;
+ * the continuous-batching decode uses its own ds4_gpu_decode_batch_workspace
+ * and per-graph single-token tensors, never batch_*).  So the family lives
+ * here ONCE per process and every graph's batch_* fields are ALIASES into
+ * this pool — use sites are untouched.
+ *
+ * Contents are call-scoped scratch (each driver re-uploads its own inputs),
+ * so pool growth needs no copy.  Growth allocates the new set FIRST, then
+ * quiesces, frees the old set, installs, and rebinds every live graph via
+ * the registry — an alloc failure mid-grow keeps the old set intact.
+ * NOT pooled: batch_ffn_out (lazy, imatrix-only), prefill_seed_router_selected
+ * (streaming seed, small), comp_selected/attn_comp_stage (written per-lane
+ * during batched decode — must stay per-graph).
+ */
+#define DS4_PREFILL_POOL_MAX_GRAPHS 64
+
+typedef struct {
+    uint32_t pc_cap; /* prefill_cap the pool is sized for; 0 = empty */
+    ds4_gpu_tensor *prefill_tokens;
+    ds4_gpu_tensor *batch_cur_hc;
+    ds4_gpu_tensor *batch_next_hc;
+    ds4_gpu_tensor *batch_flat_hc;
+    ds4_gpu_tensor *batch_hc_mix;
+    ds4_gpu_tensor *batch_hc_split;
+    ds4_gpu_tensor *batch_attn_cur;
+    ds4_gpu_tensor *batch_attn_norm;
+    ds4_gpu_tensor *batch_qr;
+    ds4_gpu_tensor *batch_qr_norm;
+    ds4_gpu_tensor *batch_q;
+    ds4_gpu_tensor *batch_q_half;
+    ds4_gpu_tensor *batch_kv_raw;
+    ds4_gpu_tensor *batch_kv;
+    ds4_gpu_tensor *batch_comp_kv;
+    ds4_gpu_tensor *batch_comp_sc;
+    ds4_gpu_tensor *batch_indexer_q;
+    ds4_gpu_tensor *batch_indexer_weights;
+    ds4_gpu_tensor *batch_heads;
+    ds4_gpu_tensor *batch_attn_low;
+    ds4_gpu_tensor *batch_attn_out;
+    ds4_gpu_tensor *batch_group_tmp;
+    ds4_gpu_tensor *batch_low_tmp;
+    ds4_gpu_tensor *batch_after_attn_hc;
+    ds4_gpu_tensor *batch_ffn_cur;
+    ds4_gpu_tensor *batch_ffn_norm;
+    ds4_gpu_tensor *batch_shared_gate;
+    ds4_gpu_tensor *batch_shared_up;
+    ds4_gpu_tensor *batch_shared_mid;
+    ds4_gpu_tensor *batch_shared_out;
+    ds4_gpu_tensor *batch_router_logits;
+    ds4_gpu_tensor *batch_router_probs;
+    ds4_gpu_tensor *batch_router_selected;
+    ds4_gpu_tensor *batch_router_weights;
+    ds4_gpu_tensor *batch_routed_gate;
+    ds4_gpu_tensor *batch_routed_up;
+    ds4_gpu_tensor *batch_routed_mid;
+    ds4_gpu_tensor *batch_routed_down;
+    ds4_gpu_tensor *batch_routed_out;
+} ds4_prefill_pool_tensors;
+
+static ds4_prefill_pool_tensors g_prefill_pool = {0};
+static ds4_gpu_graph *g_prefill_pool_graphs[DS4_PREFILL_POOL_MAX_GRAPHS];
+static uint32_t g_prefill_pool_ngraphs = 0;
+
+/* Registry helpers run under g_prefill_scratch_mu (see retain/release). */
+static bool metal_graph_prefill_pool_registry_full(void) {
+    return g_prefill_pool_ngraphs >= DS4_PREFILL_POOL_MAX_GRAPHS;
+}
+
+static void metal_graph_prefill_pool_register(ds4_gpu_graph *g) {
+    g_prefill_pool_graphs[g_prefill_pool_ngraphs++] = g;
+}
+
+static void metal_graph_prefill_pool_unregister(ds4_gpu_graph *g) {
+    for (uint32_t i = 0; i < g_prefill_pool_ngraphs; i++) {
+        if (g_prefill_pool_graphs[i] != g) continue;
+        g_prefill_pool_graphs[i] = g_prefill_pool_graphs[--g_prefill_pool_ngraphs];
+        return;
+    }
+}
+
+static void metal_graph_prefill_pool_free_set(ds4_prefill_pool_tensors *p) {
+    ds4_gpu_tensor_free(p->batch_routed_out);
+    ds4_gpu_tensor_free(p->batch_routed_down);
+    ds4_gpu_tensor_free(p->batch_routed_mid);
+    ds4_gpu_tensor_free(p->batch_routed_up);
+    ds4_gpu_tensor_free(p->batch_routed_gate);
+    ds4_gpu_tensor_free(p->batch_router_weights);
+    ds4_gpu_tensor_free(p->batch_router_selected);
+    ds4_gpu_tensor_free(p->batch_router_probs);
+    ds4_gpu_tensor_free(p->batch_router_logits);
+    ds4_gpu_tensor_free(p->batch_shared_out);
+    ds4_gpu_tensor_free(p->batch_shared_mid);
+    ds4_gpu_tensor_free(p->batch_shared_up);
+    ds4_gpu_tensor_free(p->batch_shared_gate);
+    ds4_gpu_tensor_free(p->batch_ffn_norm);
+    ds4_gpu_tensor_free(p->batch_ffn_cur);
+    ds4_gpu_tensor_free(p->batch_after_attn_hc);
+    ds4_gpu_tensor_free(p->batch_low_tmp);
+    ds4_gpu_tensor_free(p->batch_group_tmp);
+    ds4_gpu_tensor_free(p->batch_attn_out);
+    ds4_gpu_tensor_free(p->batch_attn_low);
+    ds4_gpu_tensor_free(p->batch_heads);
+    ds4_gpu_tensor_free(p->batch_indexer_weights);
+    ds4_gpu_tensor_free(p->batch_indexer_q);
+    ds4_gpu_tensor_free(p->batch_comp_sc);
+    ds4_gpu_tensor_free(p->batch_comp_kv);
+    ds4_gpu_tensor_free(p->batch_kv);
+    ds4_gpu_tensor_free(p->batch_kv_raw);
+    ds4_gpu_tensor_free(p->batch_q_half);
+    ds4_gpu_tensor_free(p->batch_q);
+    ds4_gpu_tensor_free(p->batch_qr_norm);
+    ds4_gpu_tensor_free(p->batch_qr);
+    ds4_gpu_tensor_free(p->batch_attn_norm);
+    ds4_gpu_tensor_free(p->batch_attn_cur);
+    ds4_gpu_tensor_free(p->batch_hc_split);
+    ds4_gpu_tensor_free(p->batch_hc_mix);
+    ds4_gpu_tensor_free(p->batch_flat_hc);
+    ds4_gpu_tensor_free(p->batch_next_hc);
+    ds4_gpu_tensor_free(p->batch_cur_hc);
+    ds4_gpu_tensor_free(p->prefill_tokens);
+    memset(p, 0, sizeof(*p));
+}
+
+/* Last graph released: drop the pool (runs under g_prefill_scratch_mu). */
+static void metal_graph_prefill_pool_drop(void) {
+    metal_graph_prefill_pool_free_set(&g_prefill_pool);
+}
+
+static bool metal_graph_prefill_pool_set_complete(const ds4_prefill_pool_tensors *p) {
+    return p->prefill_tokens && p->batch_cur_hc && p->batch_next_hc &&
+           p->batch_flat_hc && p->batch_hc_mix && p->batch_hc_split &&
+           p->batch_attn_cur && p->batch_attn_norm && p->batch_qr &&
+           p->batch_qr_norm && p->batch_q && p->batch_q_half &&
+           p->batch_kv_raw && p->batch_kv && p->batch_comp_kv &&
+           p->batch_comp_sc && p->batch_indexer_q && p->batch_indexer_weights &&
+           p->batch_heads && p->batch_attn_low && p->batch_attn_out &&
+           p->batch_group_tmp && p->batch_low_tmp && p->batch_after_attn_hc &&
+           p->batch_ffn_cur && p->batch_ffn_norm && p->batch_shared_gate &&
+           p->batch_shared_up && p->batch_shared_mid && p->batch_shared_out &&
+           p->batch_router_logits && p->batch_router_probs &&
+           p->batch_router_selected && p->batch_router_weights &&
+           p->batch_routed_gate && p->batch_routed_up && p->batch_routed_mid &&
+           p->batch_routed_down && p->batch_routed_out;
+}
+
+static void metal_graph_prefill_pool_bind(ds4_gpu_graph *g) {
+    g->prefill_tokens = g_prefill_pool.prefill_tokens;
+    g->batch_cur_hc = g_prefill_pool.batch_cur_hc;
+    g->batch_next_hc = g_prefill_pool.batch_next_hc;
+    g->batch_flat_hc = g_prefill_pool.batch_flat_hc;
+    g->batch_hc_mix = g_prefill_pool.batch_hc_mix;
+    g->batch_hc_split = g_prefill_pool.batch_hc_split;
+    g->batch_attn_cur = g_prefill_pool.batch_attn_cur;
+    g->batch_attn_norm = g_prefill_pool.batch_attn_norm;
+    g->batch_qr = g_prefill_pool.batch_qr;
+    g->batch_qr_norm = g_prefill_pool.batch_qr_norm;
+    g->batch_q = g_prefill_pool.batch_q;
+    g->batch_q_half = g_prefill_pool.batch_q_half;
+    g->batch_kv_raw = g_prefill_pool.batch_kv_raw;
+    g->batch_kv = g_prefill_pool.batch_kv;
+    g->batch_comp_kv = g_prefill_pool.batch_comp_kv;
+    g->batch_comp_sc = g_prefill_pool.batch_comp_sc;
+    g->batch_indexer_q = g_prefill_pool.batch_indexer_q;
+    g->batch_indexer_weights = g_prefill_pool.batch_indexer_weights;
+    g->batch_heads = g_prefill_pool.batch_heads;
+    g->batch_attn_low = g_prefill_pool.batch_attn_low;
+    g->batch_attn_out = g_prefill_pool.batch_attn_out;
+    g->batch_group_tmp = g_prefill_pool.batch_group_tmp;
+    g->batch_low_tmp = g_prefill_pool.batch_low_tmp;
+    g->batch_after_attn_hc = g_prefill_pool.batch_after_attn_hc;
+    g->batch_ffn_cur = g_prefill_pool.batch_ffn_cur;
+    g->batch_ffn_norm = g_prefill_pool.batch_ffn_norm;
+    g->batch_shared_gate = g_prefill_pool.batch_shared_gate;
+    g->batch_shared_up = g_prefill_pool.batch_shared_up;
+    g->batch_shared_mid = g_prefill_pool.batch_shared_mid;
+    g->batch_shared_out = g_prefill_pool.batch_shared_out;
+    g->batch_router_logits = g_prefill_pool.batch_router_logits;
+    g->batch_router_probs = g_prefill_pool.batch_router_probs;
+    g->batch_router_selected = g_prefill_pool.batch_router_selected;
+    g->batch_router_weights = g_prefill_pool.batch_router_weights;
+    g->batch_routed_gate = g_prefill_pool.batch_routed_gate;
+    g->batch_routed_up = g_prefill_pool.batch_routed_up;
+    g->batch_routed_mid = g_prefill_pool.batch_routed_mid;
+    g->batch_routed_down = g_prefill_pool.batch_routed_down;
+    g->batch_routed_out = g_prefill_pool.batch_routed_out;
+}
+
+/* Size (or grow) the pool for prefill_cap pc and rebind every live graph.
+ * May only run with no active command batch (graph creation qualifies:
+ * the single worker never creates a slot mid-eval). */
+static bool metal_graph_prefill_pool_ensure(uint32_t pc,
+                                            uint64_t hc_dim,
+                                            uint64_t mix_hc,
+                                            uint64_t q_rank,
+                                            uint64_t q_dim,
+                                            uint64_t comp_width_max,
+                                            uint64_t indexer_q_dim,
+                                            uint64_t low_dim,
+                                            uint64_t group_dim,
+                                            uint64_t shared_dim,
+                                            uint64_t routed_mid_dim) {
+    pthread_mutex_lock(&g_prefill_scratch_mu);
+    if (pc <= g_prefill_pool.pc_cap) {
+        pthread_mutex_unlock(&g_prefill_scratch_mu);
+        return true;
+    }
+
+    ds4_prefill_pool_tensors np = {0};
+    const uint64_t p = pc;
+    np.pc_cap = pc;
+    np.prefill_tokens = ds4_gpu_tensor_alloc(p * sizeof(int32_t));
+    np.batch_cur_hc = ds4_gpu_tensor_alloc(p * hc_dim * sizeof(float));
+    np.batch_next_hc = ds4_gpu_tensor_alloc(p * hc_dim * sizeof(float));
+    np.batch_flat_hc = ds4_gpu_tensor_alloc(p * hc_dim * sizeof(float));
+    np.batch_hc_mix = ds4_gpu_tensor_alloc(p * mix_hc * sizeof(float));
+    np.batch_hc_split = ds4_gpu_tensor_alloc(p * mix_hc * sizeof(float));
+    np.batch_attn_cur = ds4_gpu_tensor_alloc(p * DS4_N_EMBD * sizeof(float));
+    np.batch_attn_norm = ds4_gpu_tensor_alloc(p * DS4_N_EMBD * sizeof(float));
+    np.batch_qr = ds4_gpu_tensor_alloc(p * q_rank * sizeof(float));
+    np.batch_qr_norm = ds4_gpu_tensor_alloc(p * q_rank * sizeof(float));
+    np.batch_q = ds4_gpu_tensor_alloc(p * q_dim * sizeof(float));
+    np.batch_q_half = ds4_gpu_tensor_alloc(p * q_dim * sizeof(uint16_t));
+    np.batch_kv_raw = ds4_gpu_tensor_alloc(p * DS4_N_HEAD_DIM * sizeof(float));
+    np.batch_kv = ds4_gpu_tensor_alloc(p * DS4_N_HEAD_DIM * sizeof(float));
+    np.batch_comp_kv = ds4_gpu_tensor_alloc(p * comp_width_max * sizeof(float));
+    np.batch_comp_sc = ds4_gpu_tensor_alloc(p * comp_width_max * sizeof(float));
+    np.batch_indexer_q = ds4_gpu_tensor_alloc(p * indexer_q_dim * sizeof(float));
+    np.batch_indexer_weights = ds4_gpu_tensor_alloc(p * DS4_N_INDEXER_HEAD * sizeof(float));
+    np.batch_heads = ds4_gpu_tensor_alloc(p * q_dim * sizeof(float));
+    np.batch_attn_low = ds4_gpu_tensor_alloc(p * low_dim * sizeof(float));
+    np.batch_attn_out = ds4_gpu_tensor_alloc(p * DS4_N_EMBD * sizeof(float));
+    np.batch_group_tmp = ds4_gpu_tensor_alloc(p * group_dim * sizeof(float));
+    np.batch_low_tmp = ds4_gpu_tensor_alloc(p * DS4_N_LORA_O * sizeof(float));
+    np.batch_after_attn_hc = ds4_gpu_tensor_alloc(p * hc_dim * sizeof(float));
+    np.batch_ffn_cur = ds4_gpu_tensor_alloc(p * DS4_N_EMBD * sizeof(float));
+    np.batch_ffn_norm = ds4_gpu_tensor_alloc(p * DS4_N_EMBD * sizeof(float));
+    np.batch_shared_gate = ds4_gpu_tensor_alloc(p * shared_dim * sizeof(float));
+    np.batch_shared_up = ds4_gpu_tensor_alloc(p * shared_dim * sizeof(float));
+    np.batch_shared_mid = ds4_gpu_tensor_alloc(p * shared_dim * sizeof(float));
+    np.batch_shared_out = ds4_gpu_tensor_alloc(p * DS4_N_EMBD * sizeof(float));
+    np.batch_router_logits = ds4_gpu_tensor_alloc(p * DS4_N_EXPERT * sizeof(float));
+    np.batch_router_probs = ds4_gpu_tensor_alloc(p * DS4_N_EXPERT * sizeof(float));
+    np.batch_router_selected = ds4_gpu_tensor_alloc(p * DS4_N_EXPERT_USED * sizeof(int));
+    np.batch_router_weights = ds4_gpu_tensor_alloc(p * DS4_N_EXPERT_USED * sizeof(float));
+    np.batch_routed_gate = ds4_gpu_tensor_alloc(p * DS4_N_EXPERT_USED * routed_mid_dim * sizeof(float));
+    np.batch_routed_up = ds4_gpu_tensor_alloc(p * DS4_N_EXPERT_USED * routed_mid_dim * sizeof(float));
+    np.batch_routed_mid = ds4_gpu_tensor_alloc(p * DS4_N_EXPERT_USED * routed_mid_dim * sizeof(float));
+    np.batch_routed_down = ds4_gpu_tensor_alloc(p * DS4_N_EXPERT_USED * DS4_N_EMBD * sizeof(float));
+    np.batch_routed_out = ds4_gpu_tensor_alloc(p * DS4_N_EMBD * sizeof(float));
+    if (!metal_graph_prefill_pool_set_complete(&np)) {
+        /* Old set stays installed and live graphs stay valid. */
+        metal_graph_prefill_pool_free_set(&np);
+        pthread_mutex_unlock(&g_prefill_scratch_mu);
+        fprintf(stderr, "ds4: failed to size prefill work pool for chunk %u\n", pc);
+        return false;
+    }
+
+    /* Quiesce before dropping the old set: a committed batch may still
+     * reference it.  Then install and rebind every live graph. */
+    if (ds4_gpu_synchronize() == 0) {
+        metal_graph_prefill_pool_free_set(&np);
+        pthread_mutex_unlock(&g_prefill_scratch_mu);
+        return false;
+    }
+    metal_graph_prefill_pool_free_set(&g_prefill_pool);
+    g_prefill_pool = np;
+    for (uint32_t i = 0; i < g_prefill_pool_ngraphs; i++) {
+        metal_graph_prefill_pool_bind(g_prefill_pool_graphs[i]);
+    }
+    pthread_mutex_unlock(&g_prefill_scratch_mu);
+    return true;
+}
+
 /* Release every Metal tensor owned by the whole-model graph runtime. */
 static void metal_graph_free(ds4_gpu_graph *g) {
+    metal_graph_prefill_scratch_release(g);
     ds4_gpu_tensor_free(g->directional_steering_dirs);
     ds4_gpu_tensor_free(g->batch_ffn_out);
-    ds4_gpu_tensor_free(g->batch_routed_out);
-    ds4_gpu_tensor_free(g->batch_routed_down);
-    ds4_gpu_tensor_free(g->batch_routed_mid);
-    ds4_gpu_tensor_free(g->batch_routed_up);
-    ds4_gpu_tensor_free(g->batch_routed_gate);
-    ds4_gpu_tensor_free(g->batch_router_weights);
     ds4_gpu_tensor_free(g->prefill_seed_router_selected);
-    ds4_gpu_tensor_free(g->batch_router_selected);
-    ds4_gpu_tensor_free(g->batch_router_probs);
-    ds4_gpu_tensor_free(g->batch_router_logits);
-    ds4_gpu_tensor_free(g->batch_shared_out);
-    ds4_gpu_tensor_free(g->batch_shared_mid);
-    ds4_gpu_tensor_free(g->batch_shared_up);
-    ds4_gpu_tensor_free(g->batch_shared_gate);
-    ds4_gpu_tensor_free(g->batch_ffn_norm);
-    ds4_gpu_tensor_free(g->batch_ffn_cur);
-    ds4_gpu_tensor_free(g->batch_after_attn_hc);
-    ds4_gpu_tensor_free(g->batch_low_tmp);
-    ds4_gpu_tensor_free(g->batch_group_tmp);
-    ds4_gpu_tensor_free(g->batch_attn_out);
-    ds4_gpu_tensor_free(g->batch_attn_low);
-    ds4_gpu_tensor_free(g->batch_heads);
-    ds4_gpu_tensor_free(g->batch_indexer_weights);
-    ds4_gpu_tensor_free(g->batch_indexer_q);
-    ds4_gpu_tensor_free(g->batch_comp_sc);
-    ds4_gpu_tensor_free(g->batch_comp_kv);
-    ds4_gpu_tensor_free(g->batch_kv);
-    ds4_gpu_tensor_free(g->batch_kv_raw);
-    ds4_gpu_tensor_free(g->batch_q_half);
-    ds4_gpu_tensor_free(g->batch_q);
-    ds4_gpu_tensor_free(g->batch_qr_norm);
-    ds4_gpu_tensor_free(g->batch_qr);
-    ds4_gpu_tensor_free(g->batch_attn_norm);
-    ds4_gpu_tensor_free(g->batch_attn_cur);
-    ds4_gpu_tensor_free(g->batch_hc_split);
-    ds4_gpu_tensor_free(g->batch_hc_mix);
-    ds4_gpu_tensor_free(g->batch_flat_hc);
-    ds4_gpu_tensor_free(g->batch_next_hc);
-    ds4_gpu_tensor_free(g->batch_cur_hc);
-    ds4_gpu_tensor_free(g->prefill_tokens);
+    /* The batch_* family and prefill_tokens are ALIASES into the shared
+     * g_prefill_pool — pool-owned, freed only when the last graph releases
+     * (metal_graph_prefill_scratch_release above).  The memset at the end
+     * clears the aliases. */
     ds4_gpu_tensor_free(g->logits);
     ds4_gpu_tensor_free(g->mtp_raw_cache);
     ds4_gpu_tensor_free(g->mtp_next_hc);
@@ -10921,8 +11304,14 @@ static uint64_t metal_graph_context_bytes_for_kv_policy(
     if (comp_cap < 2u) comp_cap = 2u;
     const uint64_t kv_cache_bytes = metal_graph_kv_cache_bytes_for_context(ctx_size, raw_cap);
     if (kv_cache_bytes_out) *kv_cache_bytes_out = kv_cache_bytes;
+    /* Indexer scratch: one comp_cap x prefill_cap bulk score workspace that
+     * is process-SHARED and lazily grown (g_prefill_scratch) — charged here
+     * at its worst-case grown size, exact for a single graph and
+     * conservative when several graphs share it — plus the per-graph
+     * comp_cap x 1 decode-shaped scores + mask. */
     uint64_t bytes = kv_cache_bytes +
-                     2ull * comp_cap * prefill_cap * sizeof(float);
+                     ((uint64_t)comp_cap * prefill_cap + 2ull * comp_cap) *
+                         sizeof(float);
     if (DS4_GPU_ATTN_COMP_CACHE_F16) {
         uint64_t attn_stage_cap = (uint64_t)(prefill_cap / min_ratio + 2u);
         if (attn_stage_cap < 2u) attn_stage_cap = 2u;
@@ -11090,6 +11479,7 @@ static bool metal_graph_alloc_raw_cap(
         uint32_t                prefill_cap,
         bool                    enable_mtp) {
     memset(g, 0, sizeof(*g));
+    if (!metal_graph_prefill_scratch_retain(g)) return false;
     g->mtp_enabled = enable_mtp;
     if (raw_cap == 0) raw_cap = 1;
     if (ctx_size == 0) ctx_size = raw_cap;
@@ -11250,8 +11640,15 @@ static bool metal_graph_alloc_raw_cap(
     }
     g->indexer_q = ds4_gpu_tensor_alloc(indexer_q_dim * sizeof(float));
     g->indexer_weights = ds4_gpu_tensor_alloc((uint64_t)DS4_N_INDEXER_HEAD * sizeof(float));
-    g->indexer_scores = ds4_gpu_tensor_alloc((uint64_t)g->comp_cap * pc * sizeof(float));
-    g->comp_mask = ds4_gpu_tensor_alloc((uint64_t)g->comp_cap * pc * sizeof(float));
+    /* Decode-shaped indexer scratch only: one token per use, so comp_cap x 1.
+     * The single-token decode path and the token-by-token tail of
+     * encode_layer_attention_batch write at most one score/mask row here (and
+     * per-lane concurrently in batched decode, which is why these stay
+     * per-graph).  The comp_cap x prefill_cap BULK score matrix lives in the
+     * process-shared g_prefill_scratch workspace instead — sizing it per
+     * graph was ~2 GiB/slot at 512k ctx, the old fixed footprint floor. */
+    g->indexer_scores = ds4_gpu_tensor_alloc((uint64_t)g->comp_cap * sizeof(float));
+    g->comp_mask = ds4_gpu_tensor_alloc((uint64_t)g->comp_cap * sizeof(float));
     g->comp_selected = ds4_gpu_tensor_alloc((uint64_t)(DS4_N_INDEXER_TOP_K ? DS4_N_INDEXER_TOP_K : 1u) *
                                               pc * sizeof(uint32_t));
     g->heads = ds4_gpu_tensor_alloc(q_dim * sizeof(float));
@@ -11303,50 +11700,22 @@ static bool metal_graph_alloc_raw_cap(
         g->mtp_n_raw = 0;
     }
 
-    g->prefill_tokens = ds4_gpu_tensor_alloc(pc * sizeof(int32_t));
-    g->batch_cur_hc = ds4_gpu_tensor_alloc(pc * hc_dim * sizeof(float));
-    g->batch_next_hc = ds4_gpu_tensor_alloc(pc * hc_dim * sizeof(float));
-    g->batch_flat_hc = ds4_gpu_tensor_alloc(pc * hc_dim * sizeof(float));
-    g->batch_hc_mix = ds4_gpu_tensor_alloc(pc * mix_hc * sizeof(float));
-    g->batch_hc_split = ds4_gpu_tensor_alloc(pc * mix_hc * sizeof(float));
-    g->batch_attn_cur = ds4_gpu_tensor_alloc(pc * DS4_N_EMBD * sizeof(float));
-    g->batch_attn_norm = ds4_gpu_tensor_alloc(pc * DS4_N_EMBD * sizeof(float));
-    g->batch_qr = ds4_gpu_tensor_alloc(pc * q_rank * sizeof(float));
-    g->batch_qr_norm = ds4_gpu_tensor_alloc(pc * q_rank * sizeof(float));
-    g->batch_q = ds4_gpu_tensor_alloc(pc * q_dim * sizeof(float));
-    g->batch_q_half = ds4_gpu_tensor_alloc(pc * q_dim * sizeof(uint16_t));
-    g->batch_kv_raw = ds4_gpu_tensor_alloc(pc * DS4_N_HEAD_DIM * sizeof(float));
-    g->batch_kv = ds4_gpu_tensor_alloc(pc * DS4_N_HEAD_DIM * sizeof(float));
-    g->batch_comp_kv = ds4_gpu_tensor_alloc(pc * comp_width_max * sizeof(float));
-    g->batch_comp_sc = ds4_gpu_tensor_alloc(pc * comp_width_max * sizeof(float));
-    g->batch_indexer_q = ds4_gpu_tensor_alloc(pc * indexer_q_dim * sizeof(float));
-    g->batch_indexer_weights = ds4_gpu_tensor_alloc(pc * DS4_N_INDEXER_HEAD * sizeof(float));
-    g->batch_heads = ds4_gpu_tensor_alloc(pc * q_dim * sizeof(float));
-    g->batch_attn_low = ds4_gpu_tensor_alloc(pc * low_dim * sizeof(float));
-    g->batch_attn_out = ds4_gpu_tensor_alloc(pc * DS4_N_EMBD * sizeof(float));
-    g->batch_group_tmp = ds4_gpu_tensor_alloc(pc * group_dim * sizeof(float));
-    g->batch_low_tmp = ds4_gpu_tensor_alloc(pc * DS4_N_LORA_O * sizeof(float));
-    g->batch_after_attn_hc = ds4_gpu_tensor_alloc(pc * hc_dim * sizeof(float));
-    g->batch_ffn_cur = ds4_gpu_tensor_alloc(pc * DS4_N_EMBD * sizeof(float));
-    g->batch_ffn_norm = ds4_gpu_tensor_alloc(pc * DS4_N_EMBD * sizeof(float));
-    g->batch_shared_gate = ds4_gpu_tensor_alloc(pc * shared_dim * sizeof(float));
-    g->batch_shared_up = ds4_gpu_tensor_alloc(pc * shared_dim * sizeof(float));
-    g->batch_shared_mid = ds4_gpu_tensor_alloc(pc * shared_dim * sizeof(float));
-    g->batch_shared_out = ds4_gpu_tensor_alloc(pc * DS4_N_EMBD * sizeof(float));
-    g->batch_router_logits = ds4_gpu_tensor_alloc(pc * DS4_N_EXPERT * sizeof(float));
-    g->batch_router_probs = ds4_gpu_tensor_alloc(pc * DS4_N_EXPERT * sizeof(float));
-    g->batch_router_selected = ds4_gpu_tensor_alloc(pc * DS4_N_EXPERT_USED * sizeof(int));
-    g->batch_router_weights = ds4_gpu_tensor_alloc(pc * DS4_N_EXPERT_USED * sizeof(float));
+    /* The prefill work-tensor family (batch_*) is a process-shared pool —
+     * these fields become ALIASES into g_prefill_pool, owned by the pool and
+     * never freed per graph.  On failure the fields stay NULL and the `ok`
+     * chain below fails this init.  prefill_seed_router_selected stays
+     * per-graph (streaming seed state, small, not call-scoped scratch). */
+    if (metal_graph_prefill_pool_ensure((uint32_t)pc, hc_dim, mix_hc,
+                                        q_rank, q_dim, comp_width_max,
+                                        indexer_q_dim, low_dim, group_dim,
+                                        shared_dim, routed_mid_dim)) {
+        metal_graph_prefill_pool_bind(g);
+    }
     g->prefill_seed_router_selected =
         ds4_gpu_tensor_alloc((uint64_t)DS4_N_LAYER *
                              DS4_STREAMING_PREFILL_CACHE_SEED_MAX_TOKENS *
                              DS4_N_EXPERT_USED *
                              sizeof(int32_t));
-    g->batch_routed_gate = ds4_gpu_tensor_alloc(pc * DS4_N_EXPERT_USED * routed_mid_dim * sizeof(float));
-    g->batch_routed_up = ds4_gpu_tensor_alloc(pc * DS4_N_EXPERT_USED * routed_mid_dim * sizeof(float));
-    g->batch_routed_mid = ds4_gpu_tensor_alloc(pc * DS4_N_EXPERT_USED * routed_mid_dim * sizeof(float));
-    g->batch_routed_down = ds4_gpu_tensor_alloc(pc * DS4_N_EXPERT_USED * DS4_N_EMBD * sizeof(float));
-    g->batch_routed_out = ds4_gpu_tensor_alloc(pc * DS4_N_EMBD * sizeof(float));
 
     bool layer_cache_ok = true;
     for (uint32_t il = 0; layer_cache_ok && il < DS4_N_LAYER; il++) {
@@ -18708,7 +19077,14 @@ static bool metal_graph_encode_layer_attention_batch(
                                                      DS4_N_HEAD_DIM) != 0;
             if (ok && ratio == 4 && n_comp > DS4_N_INDEXER_TOP_K) {
                 const float index_scale = 1.0f / sqrtf((float)(DS4_N_INDEXER_HEAD_DIM * DS4_N_INDEXER_HEAD));
-                if (index_stage_profile) {
+                /* Bulk n_comp x n_tokens scores go to the shared prefill
+                 * workspace (the driver reserved it before this command
+                 * batch opened); NULL here fails the eval, never falls back
+                 * to the per-graph one-row buffer. */
+                ds4_gpu_tensor *bulk_scores =
+                    metal_graph_prefill_scratch_scores((uint64_t)n_comp * n_tokens);
+                if (!bulk_scores) ok = false;
+                if (ok && index_stage_profile) {
                     ok = metal_graph_indexer_stage_profile_boundary(NULL,
                                                                     il,
                                                                     pos0,
@@ -18716,7 +19092,8 @@ static bool metal_graph_encode_layer_attention_batch(
                                                                     n_comp,
                                                                     &index_stage_t0);
                 }
-                ok = ds4_gpu_indexer_scores_decode_batch_tensor(g->indexer_scores,
+                if (ok) {
+                    ok = ds4_gpu_indexer_scores_decode_batch_tensor(bulk_scores,
                                                                   g->batch_indexer_q,
                                                                   g->batch_indexer_weights,
                                                                   g->layer_index_comp_cache[il],
@@ -18727,6 +19104,7 @@ static bool metal_graph_encode_layer_attention_batch(
                                                                   DS4_N_INDEXER_HEAD_DIM,
                                                                   ratio,
                                                                   index_scale) != 0;
+                }
                 if (ok && index_stage_profile) {
                     ok = metal_graph_indexer_stage_profile_boundary("score",
                                                                     il,
@@ -18737,14 +19115,14 @@ static bool metal_graph_encode_layer_attention_batch(
                 }
                 if (ok) {
                     metal_graph_debug_dump_tensor("indexer_scores",
-                                                  g->indexer_scores,
+                                                  bulk_scores,
                                                   (uint64_t)n_comp * n_tokens,
                                                   il,
                                                   pos0);
                 }
                 if (ok) {
                     ok = ds4_gpu_indexer_topk_tensor(g->comp_selected,
-                                                       g->indexer_scores,
+                                                       bulk_scores,
                                                        n_comp,
                                                        n_tokens,
                                                        DS4_N_INDEXER_TOP_K) != 0;
@@ -18800,6 +19178,13 @@ static bool metal_graph_encode_layer_attention_batch(
                                                                         &index_stage_t0);
                     }
                 } else {
+                    /* use_comp_mask is only ever set together with
+                     * use_indexed_comp, which takes the branch above — so
+                     * this mask argument is NULL in practice.  If a future
+                     * change makes it live for n_tokens > 1, g->comp_mask is
+                     * now sized comp_cap x 1 (single-row uses only) and a
+                     * multi-row mask must come from a properly sized shared
+                     * workspace instead. */
                     ok = ds4_gpu_attention_decode_mixed_batch_heads_tensor(g->batch_heads,
                                                                              model->map,
                                                                              model->size,
@@ -18829,7 +19214,13 @@ static bool metal_graph_encode_layer_attention_batch(
         if (ok && zero_prefix && topk_prefill_needed && n_comp != 0) {
             const float index_scale = 1.0f / sqrtf((float)(DS4_N_INDEXER_HEAD_DIM * DS4_N_INDEXER_HEAD));
             double index_stage_t0 = 0.0;
-            if (index_stage_profile) {
+            /* Bulk scores live in the shared prefill workspace (reserved by
+             * the driver before this command batch); see the mixed-batch
+             * branch above. */
+            ds4_gpu_tensor *bulk_scores =
+                metal_graph_prefill_scratch_scores((uint64_t)n_comp * n_tokens);
+            if (!bulk_scores) ok = false;
+            if (ok && index_stage_profile) {
                 ok = metal_graph_indexer_stage_profile_boundary(NULL,
                                                                 il,
                                                                 pos0,
@@ -18837,7 +19228,8 @@ static bool metal_graph_encode_layer_attention_batch(
                                                                 n_comp,
                                                                 &index_stage_t0);
             }
-            ok = ds4_gpu_indexer_scores_prefill_tensor(g->indexer_scores,
+            if (ok) {
+                ok = ds4_gpu_indexer_scores_prefill_tensor(bulk_scores,
                                                          g->batch_indexer_q,
                                                          g->batch_indexer_weights,
                                                          g->layer_index_comp_cache[il],
@@ -18847,6 +19239,7 @@ static bool metal_graph_encode_layer_attention_batch(
                                                          DS4_N_INDEXER_HEAD_DIM,
                                                          ratio,
                                                          index_scale) != 0;
+            }
             if (ok && index_stage_profile) {
                 ok = metal_graph_indexer_stage_profile_boundary("score",
                                                                 il,
@@ -18857,14 +19250,14 @@ static bool metal_graph_encode_layer_attention_batch(
             }
             if (ok) {
                 metal_graph_debug_dump_tensor("indexer_scores",
-                                              g->indexer_scores,
+                                              bulk_scores,
                                               (uint64_t)n_comp * n_tokens,
                                               il,
                                               pos0);
             }
             if (ok) {
                 ok = ds4_gpu_indexer_topk_tensor(g->comp_selected,
-                                                   g->indexer_scores,
+                                                   bulk_scores,
                                                    n_comp,
                                                    n_tokens,
                                                    DS4_N_INDEXER_TOP_K) != 0;
@@ -20966,6 +21359,9 @@ static bool metal_graph_prefill_layer_major(
             need[il] = ratio ? upto / ratio + 2u : 0u;
         }
         if (!metal_graph_grow_comp(g, need)) return false;
+        /* Same discipline for the shared bulk indexer-score workspace: it is
+         * grown only here, before any command batch of this chunk opens. */
+        if (!metal_graph_prefill_scratch_reserve(g, start, n_tokens)) return false;
     }
 
     const bool split_profile = getenv("DS4_METAL_GRAPH_PREFILL_SPLIT_PROFILE") != NULL;
@@ -21768,6 +22164,10 @@ static bool metal_graph_verify_suffix_tops(
                                                          n_tokens);
     if (!ok) return false;
 
+    /* The batched layer encode below can hit bulk indexer scoring; reserve
+     * the shared workspace while no command batch is active. */
+    if (!metal_graph_prefill_scratch_reserve(g, start, n_tokens)) return false;
+
     const bool saved_capture = g->spec_capture_prefix1;
     g->spec_capture_prefix1 = capture_prefix1 && n_tokens == 2;
 
@@ -22077,9 +22477,12 @@ ds4_context_memory ds4_context_memory_estimate_with_prefill(
         }
         uint64_t attn_stage_cap = (uint64_t)(m.prefill_cap / min_ratio + 2u);
         if (attn_stage_cap < 2u) attn_stage_cap = 2u;
-        m.scratch_bytes = 2ull *
-                          m.comp_cap *
-                          m.prefill_cap *
+        /* comp_cap x prefill_cap bulk indexer scores are a process-shared,
+         * lazily-grown workspace (g_prefill_scratch): worst-case grown size
+         * once per process, NOT per session graph.  The per-graph residue is
+         * the comp_cap x 1 decode scores + mask. */
+        m.scratch_bytes = ((uint64_t)m.comp_cap * m.prefill_cap +
+                           2ull * m.comp_cap) *
                           sizeof(float) +
                           attn_stage_cap * DS4_N_HEAD_DIM * sizeof(float);
     } else {
@@ -27132,6 +27535,30 @@ int ds4_session_eval_layer_slice(ds4_session *s,
 
     const uint64_t hc_dim = (uint64_t)DS4_N_HC * DS4_N_EMBD;
     const uint64_t hc_bytes = (uint64_t)n_tokens * hc_dim * sizeof(float);
+
+    /* The distributed layer-slice branches below encode straight into the
+     * caches without passing through the drivers that pre-grow the lazy comp
+     * caches (b1c8fc1 left this path uncovered — under-grow fails the store,
+     * it does not corrupt, but it would still fail the request).  Close that
+     * gap here, while no command batch is active, and reserve the shared
+     * bulk-score workspace for the multi-token case. */
+    {
+        uint32_t need[DS4_MAX_LAYER];
+        const uint32_t upto = pos0 + n_tokens;
+        for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+            const uint32_t ratio = ds4_layer_compress_ratio(il);
+            need[il] = ratio ? upto / ratio + 2u : 0u;
+        }
+        if (!metal_graph_grow_comp(g, need) ||
+            (n_tokens > 1u &&
+             !metal_graph_prefill_scratch_reserve(g, pos0, n_tokens))) {
+            if (errlen) snprintf(err, errlen,
+                                 "layer-slice comp cache/scratch reserve failed");
+            s->checkpoint_valid = false;
+            return 1;
+        }
+    }
+
     if (n_tokens == 1 && pos0 > 0) {
         if (g->raw_cap == 0) {
             if (errlen) snprintf(err, errlen, "%s layer-slice decode has no raw KV cache",
