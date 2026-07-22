@@ -280,17 +280,20 @@ typedef enum {
     DS4_BATCH_LANE_UNTOUCHED = 1,
     /* This lane caused the batch to be rejected before any state changed.
      * Its session state is unchanged, but re-batching the same set will fail
-     * the same way; callers should fall back to ds4_session_eval() for it
-     * (which errors lane-locally if the cause was real, e.g. a compressed-KV
-     * grow allocation failure). */
+     * the same way; callers should STOP batching this lane (some causes,
+     * e.g. the lane-local FFN path requirement, persist for many steps) and
+     * fall back to ds4_session_eval() for it, which errors lane-locally if
+     * the cause was real (e.g. a compressed-KV grow allocation failure). */
     DS4_BATCH_LANE_REJECTED = 2,
     /* An in-flight backend failure left the lane's state unrecoverable; the
      * session has been invalidated and must be re-synced before reuse. */
     DS4_BATCH_LANE_FAILED = 3,
 } ds4_batch_lane_status;
 /* ds4_session_eval_batch with per-lane failure attribution.  lane_status may
- * be NULL; when given it must hold n_sessions entries and is always fully
- * written.  Returns 0 iff every lane is DS4_BATCH_LANE_OK. */
+ * be NULL; when given it must hold n_sessions entries, and the first
+ * min(n_sessions, 8) entries are always written (n_sessions > 8 is itself an
+ * invalid-batch failure, so entries past 8 are never touched).  Returns 0
+ * iff every lane is DS4_BATCH_LANE_OK. */
 int ds4_session_eval_batch_status(ds4_session *const *sessions, const int *tokens,
                                   uint32_t n_sessions,
                                   ds4_batch_lane_status *lane_status,

@@ -7766,6 +7766,15 @@ struct server {
     FILE *trace;
     pthread_mutex_t trace_mu;
     uint64_t trace_seq;
+    /* Batched-decode recovery telemetry: worker-thread writes, exported by
+     * /v1/slots with the same advisory-snapshot semantics as the other
+     * counters (reads may observe mid-update values).  A live server that is
+     * quietly losing its batching win to rejected lanes shows up here rather
+     * than as unexplained throughput loss. */
+    uint64_t batch_steps;              /* successful >=2-lane batched evals  */
+    uint64_t batch_lane_rejects;       /* lanes excluded after a rejection   */
+    uint64_t batch_solo_fallbacks;     /* singleton evals taken on failure   */
+    uint64_t batch_inflight_failures;  /* whole-batch in-flight failures     */
 };
 
 /* Jobs are stack-owned by the client thread.  The worker signals completion
@@ -9543,6 +9552,12 @@ typedef struct {
     generation_lane_phase phase;
     generation_decode_state decode;
     bool cleanup_done;
+    /* Set when a batched eval rejected this lane.  Rejection causes can
+     * persist for many steps (e.g. the lane-local FFN path requirement), so
+     * a rejected lane is excluded from every later batch of this request and
+     * decodes singleton alongside — otherwise one such lane would re-poison
+     * each gather and quietly degrade the whole batch to serial. */
+    bool batch_excluded;
 } generation_lane;
 
 static void generation_decode_state_init(
@@ -11563,6 +11578,8 @@ static void *worker_main(void *arg) {
         ds4_session *eval_session[8];
         int eval_token[8];
         int neval = 0;
+        int solo_lane[8];
+        int nsolo = 0;
         for (int i = 0; i < nlanes; i++) {
             generation_lane *lane = &lanes[i];
             if (lane->phase != GENERATION_LANE_READY) continue;
@@ -11580,6 +11597,10 @@ static void *worker_main(void *arg) {
                 lane->phase = GENERATION_LANE_FINALIZE;
                 continue;
             }
+            if (lane->batch_excluded) {
+                solo_lane[nsolo++] = i;
+                continue;
+            }
             eval_lane[neval] = i;
             eval_session[neval] = lane->slot->session;
             eval_token[neval] = d->pending_token;
@@ -11592,6 +11613,28 @@ static void *worker_main(void *arg) {
             const int failed = ds4_session_eval_batch_status(
                     eval_session, eval_token, (uint32_t)neval, lane_status,
                     batch_err, sizeof(batch_err));
+            if (failed) {
+                /* The pre-flight failure classes recover silently below;
+                 * without a log line a lane thrashing between reject and
+                 * fallback would only show up as throughput loss.  Messages
+                 * carry lane indices, never request content. */
+                static double last_batch_fail_log;
+                const double log_now = now_sec();
+                if (log_now - last_batch_fail_log >= 1.0) {
+                    last_batch_fail_log = log_now;
+                    server_log(DS4_LOG_WARNING,
+                               "ds4-server: batched decode step failed (%s); recovering lane-locally",
+                               batch_err[0] ? batch_err : "no detail");
+                }
+                for (int k = 0; k < neval; k++) {
+                    if (lane_status[k] == DS4_BATCH_LANE_FAILED) {
+                        s->batch_inflight_failures++;
+                        break;
+                    }
+                }
+            } else {
+                s->batch_steps++;
+            }
             for (int k = 0; k < neval; k++) {
                 generation_lane *lane = &lanes[eval_lane[k]];
                 generation_decode_state *d = &lane->decode;
@@ -11606,9 +11649,10 @@ static void *worker_main(void *arg) {
                  * nothing, so evaluate the untouched lanes through the
                  * singleton path — bitwise identical to the batched step by
                  * the parity contract — this iteration.  A REJECTED culprit
-                 * takes the same singleton fallback: if its cause was real
-                 * (e.g. comp-KV grow allocation failure) the singleton eval
-                 * fails too and only that lane errors. */
+                 * takes the same singleton fallback (if its cause was real,
+                 * e.g. comp-KV grow OOM, the singleton fails too and only
+                 * that lane errors) and is excluded from future batches so a
+                 * persistent cause cannot re-poison every later gather. */
                 if (lane_status[k] == DS4_BATCH_LANE_FAILED) {
                     d->finish = "error";
                     d->ntok = 0;
@@ -11617,6 +11661,11 @@ static void *worker_main(void *arg) {
                     lane->phase = GENERATION_LANE_FINALIZE;
                     continue;
                 }
+                if (lane_status[k] == DS4_BATCH_LANE_REJECTED) {
+                    lane->batch_excluded = true;
+                    s->batch_lane_rejects++;
+                }
+                s->batch_solo_fallbacks++;
                 server_bind_slot(s, lane->slot);
                 if (generation_lane_eval_pending_single(
                         s, lane->request_job, d) != GENERATION_DECODE_ACTIVE) {
@@ -11633,8 +11682,20 @@ static void *worker_main(void *arg) {
             }
         }
 
-        for (int k = 0; k < neval; k++) {
-            generation_lane *lane = &lanes[eval_lane[k]];
+        /* Batch-excluded lanes decode singleton alongside the batch. */
+        for (int k = 0; k < nsolo; k++) {
+            generation_lane *lane = &lanes[solo_lane[k]];
+            server_bind_slot(s, lane->slot);
+            if (generation_lane_eval_pending_single(
+                    s, lane->request_job, &lane->decode) !=
+                GENERATION_DECODE_ACTIVE) {
+                lane->phase = GENERATION_LANE_FINALIZE;
+            }
+        }
+
+        for (int k = 0; k < neval + nsolo; k++) {
+            const int li = k < neval ? eval_lane[k] : solo_lane[k - neval];
+            generation_lane *lane = &lanes[li];
             if (lane->phase != GENERATION_LANE_READY) continue;
             server_bind_slot(s, lane->slot);
             if (!generation_lane_consume_evaluated(s, lane))
@@ -11850,10 +11911,17 @@ static bool send_slots(server *s, int fd) {
     buf b = {0};
     buf_printf(&b, "{\"object\":\"ds4.slots\",\"sessions\":%d,\"ctx\":%d,"
                    "\"batching\":%s,\"lane_cap\":%d,"
-                   "\"phys_footprint_bytes\":%llu,\"slots\":[",
+                   "\"phys_footprint_bytes\":%llu,"
+                   "\"batch_steps\":%llu,\"batch_lane_rejects\":%llu,"
+                   "\"batch_solo_fallbacks\":%llu,"
+                   "\"batch_inflight_failures\":%llu,\"slots\":[",
                s->nslots, s->ctx_size, batching ? "true" : "false",
                generation_worker_capacity(batching, s->nslots),
-               (unsigned long long)server_phys_footprint_bytes());
+               (unsigned long long)server_phys_footprint_bytes(),
+               (unsigned long long)s->batch_steps,
+               (unsigned long long)s->batch_lane_rejects,
+               (unsigned long long)s->batch_solo_fallbacks,
+               (unsigned long long)s->batch_inflight_failures);
     pthread_mutex_lock(&s->tool_mu);
     for (int i = 0; i < s->nslots; i++) {
         session_slot *sl = &s->slots[i];
@@ -12459,6 +12527,12 @@ int main(int argc, char **argv) {
         return 1;
     }
     g_listen_fd = lfd;
+    if (getenv("DS4_TEST_DECODE_BATCH_FAIL")) {
+        server_log(DS4_LOG_WARNING,
+                   "ds4-server: *** DS4_TEST_DECODE_BATCH_FAIL is set — decode "
+                   "fault injection is ACTIVE.  Test runs only; NEVER run a "
+                   "production server with this variable. ***");
+    }
     server_log(DS4_LOG_DEFAULT, "ds4-server: listening on http://%s:%d", cfg.host, cfg.port);
 
     while (!g_stop_requested) {

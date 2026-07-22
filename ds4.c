@@ -27204,8 +27204,21 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
 #endif
 }
 
+/* Fault-injection markers for the lane-local recovery tests; see the
+ * DS4_TEST_DECODE_BATCH_FAIL comment above decode_batch_fail_injection(). */
+static ds4_session *g_decode_batch_fail_solo_session;
+static ds4_session *g_decode_batch_fail_sticky_session;
+
 void ds4_session_free(ds4_session *s) {
     if (!s) return;
+    /* Disarm any fault-injection marker aimed at this session so the
+     * test-only pointers can never match an unrelated future session. */
+    if (g_decode_batch_fail_solo_session == s) {
+        g_decode_batch_fail_solo_session = NULL;
+    }
+    if (g_decode_batch_fail_sticky_session == s) {
+        g_decode_batch_fail_sticky_session = NULL;
+    }
     ds4_dist_session_free(s->distributed);
     if (ds4_session_is_cpu(s)) {
         kv_cache_free(&s->cpu_cache);
@@ -28271,11 +28284,15 @@ static int ds4_session_eval_internal(ds4_session *s, int token, bool probe_mtp,
  * fails that session's next singleton eval, so a caller's full
  * reject-then-singleton fallback chain can be exercised end to end.  mode
  * "inflight" mimics a Metal command-buffer failure after submission: every
- * lane is invalidated.  Test-only; the variable must never be set on a
- * production server. */
-static ds4_session *g_decode_batch_fail_solo_session;
-
+ * lane is invalidated.  mode "sticky" rejects the chosen lane's SESSION on
+ * every subsequent batched eval it appears in (its singleton evals still
+ * succeed) — this emulates a persistent per-lane rejection such as the
+ * lane-local FFN path requirement, so callers' batch-exclusion handling can
+ * be exercised.  The call counter resets each time the variable transitions
+ * from unset to set, so a test's step numbers count from its own setenv.
+ * Test-only; the variable must never be set on a production server. */
 #if !defined(DS4_NO_GPU) && defined(__APPLE__)
+static bool g_decode_batch_fail_armed;
 static uint32_t g_decode_batch_fail_calls;
 
 static bool decode_batch_fail_injection(ds4_session *const *sessions,
@@ -28283,7 +28300,26 @@ static bool decode_batch_fail_injection(ds4_session *const *sessions,
                                         uint32_t *lane_out,
                                         bool *inflight_out) {
     const char *spec = getenv("DS4_TEST_DECODE_BATCH_FAIL");
-    if (!spec || !spec[0]) return false;
+    if (!spec || !spec[0]) {
+        g_decode_batch_fail_armed = false;
+        g_decode_batch_fail_sticky_session = NULL;
+        return false;
+    }
+    if (!g_decode_batch_fail_armed) {
+        g_decode_batch_fail_armed = true;
+        g_decode_batch_fail_calls = 0;
+        g_decode_batch_fail_sticky_session = NULL;
+    }
+    if (g_decode_batch_fail_sticky_session) {
+        for (uint32_t i = 0; i < n_sessions; i++) {
+            if (sessions[i] == g_decode_batch_fail_sticky_session) {
+                *lane_out = i;
+                *inflight_out = false;
+                return true;
+            }
+        }
+        return false;
+    }
     char *end = NULL;
     const unsigned long lane = strtoul(spec, &end, 10);
     if (end == spec || *end != ':') return false;
@@ -28298,6 +28334,9 @@ static bool decode_batch_fail_injection(ds4_session *const *sessions,
     *inflight_out = strcmp(mode, "inflight") == 0;
     if (strcmp(mode, "solo") == 0) {
         g_decode_batch_fail_solo_session = sessions[lane];
+    }
+    if (strcmp(mode, "sticky") == 0) {
+        g_decode_batch_fail_sticky_session = sessions[lane];
     }
     return true;
 }

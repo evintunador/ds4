@@ -107,6 +107,14 @@ from timing runs, and record hardware and thermal conditions for timing.
   injected per-lane fault — `DS4_TEST_DECODE_BATCH_FAIL` — must error only
   the culprit lane while every survivor's logits stay bitwise identical to
   an uninjected run).
+- Run the live-server recovery integration (real worker loop, not the
+  engine-level emulation): `python3 tests/test_lane_recovery_server.py`.
+  It boots its own throwaway servers on a scratch port and asserts, per
+  injected failure mode, HTTP-visible blast radius, byte-identical survivor
+  outputs vs an uninjected baseline, and the /v1/slots batch_* recovery
+  counters — including the sticky-rejection regression (a persistently
+  rejected lane must be excluded once and decode singleton alongside, never
+  degrade the whole batch to serial).
 - Run the balanced-order timings (not the default correctness suite):
   `./ds4_test --metal-session-batch-timing` and
   `./ds4_test --metal-shared-gate-up-batch-timing`.
