@@ -4194,6 +4194,75 @@ static void test_metal_session_batch_fault_referee(void) {
             TEST_ASSERT(ds4_session_pos(session[b]) == 0);
         }
     }
+    if (!ready) goto cleanup;
+
+    /* "sticky" mode: one SESSION is persistently rejected on every batch it
+     * appears in (its singleton evals still succeed) — the engine-level
+     * contract behind the server's batch-exclusion handling.  Rejection must
+     * repeat while the session is batched, vanish when it is not, leave the
+     * singleton path working, and disarm when the variable is unset. */
+    for (uint32_t i = 0; i < TEST_FAULT_LANES && ready; i++) {
+        ready = test_metal_batch_restore(session[i], &base[i], "fault sticky reset");
+    }
+    if (ready) {
+        TEST_ASSERT(setenv("DS4_TEST_DECODE_BATCH_FAIL", "0:0:sticky", 1) == 0);
+        ds4_session *lanes[TEST_FAULT_LANES];
+        int tokens[TEST_FAULT_LANES];
+        int pos_before[TEST_FAULT_LANES];
+        ds4_batch_lane_status st[TEST_FAULT_LANES];
+        for (uint32_t b = 0; b < TEST_FAULT_LANES; b++) {
+            lanes[b] = session[b];
+            tokens[b] = ds4_session_argmax(session[b]);
+            TEST_ASSERT(tokens[b] == ref_tokens[0][b]);
+            pos_before[b] = ds4_session_pos(session[b]);
+        }
+        /* Two batches containing the sticky session: rejected both times. */
+        for (uint32_t attempt = 0; attempt < 2; attempt++) {
+            err[0] = '\0';
+            TEST_ASSERT(ds4_session_eval_batch_status(lanes, tokens,
+                                                      TEST_FAULT_LANES, st,
+                                                      err, sizeof(err)) != 0);
+            for (uint32_t b = 0; b < TEST_FAULT_LANES; b++) {
+                TEST_ASSERT(st[b] == (b == 0u ? DS4_BATCH_LANE_REJECTED :
+                                                DS4_BATCH_LANE_UNTOUCHED));
+                TEST_ASSERT(ds4_session_pos(session[b]) == pos_before[b]);
+            }
+        }
+        /* A batch without the sticky session succeeds bitwise. */
+        err[0] = '\0';
+        TEST_ASSERT(ds4_session_eval_batch_status(lanes + 1, tokens + 1,
+                                                  TEST_FAULT_LANES - 1u, st,
+                                                  err, sizeof(err)) == 0);
+        for (uint32_t b = 1; ready && b < TEST_FAULT_LANES; b++) {
+            TEST_ASSERT(st[b - 1u] == DS4_BATCH_LANE_OK);
+            const float *want = ref + (size_t)b * (size_t)vocab;  /* step 0 */
+            TEST_ASSERT(ds4_session_copy_logits(session[b], got, vocab) == vocab);
+            TEST_ASSERT(memcmp(got, want, (size_t)vocab * sizeof(*got)) == 0);
+        }
+        /* The sticky session's singleton eval is unaffected. */
+        err[0] = '\0';
+        TEST_ASSERT(ds4_session_eval(session[0], tokens[0],
+                                     err, sizeof(err)) == 0);
+        TEST_ASSERT(ds4_session_copy_logits(session[0], got, vocab) == vocab);
+        TEST_ASSERT(memcmp(got, ref, (size_t)vocab * sizeof(*got)) == 0);
+        unsetenv("DS4_TEST_DECODE_BATCH_FAIL");
+        /* After unset the marker disarms: the full set batches again. */
+        for (uint32_t b = 0; b < TEST_FAULT_LANES; b++) {
+            tokens[b] = ds4_session_argmax(session[b]);
+            TEST_ASSERT(tokens[b] == ref_tokens[1][b]);
+        }
+        err[0] = '\0';
+        TEST_ASSERT(ds4_session_eval_batch_status(lanes, tokens,
+                                                  TEST_FAULT_LANES, st,
+                                                  err, sizeof(err)) == 0);
+        for (uint32_t b = 0; ready && b < TEST_FAULT_LANES; b++) {
+            TEST_ASSERT(st[b] == DS4_BATCH_LANE_OK);
+            const float *want = ref +
+                ((size_t)1 * TEST_FAULT_LANES + b) * (size_t)vocab;
+            TEST_ASSERT(ds4_session_copy_logits(session[b], got, vocab) == vocab);
+            TEST_ASSERT(memcmp(got, want, (size_t)vocab * sizeof(*got)) == 0);
+        }
+    }
 
 cleanup:
     unsetenv("DS4_TEST_DECODE_BATCH_FAIL");

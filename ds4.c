@@ -28309,6 +28309,12 @@ static bool decode_batch_fail_injection(ds4_session *const *sessions,
         g_decode_batch_fail_armed = true;
         g_decode_batch_fail_calls = 0;
         g_decode_batch_fail_sticky_session = NULL;
+        /* Every binary that reaches a batched eval announces the injection,
+         * not just ds4-server's startup banner — a leftover variable in a
+         * shell must never corrupt results silently. */
+        fprintf(stderr,
+                "ds4: *** DS4_TEST_DECODE_BATCH_FAIL fault injection ACTIVE "
+                "— test runs only; batched decode will fail on purpose ***\n");
     }
     if (g_decode_batch_fail_sticky_session) {
         for (uint32_t i = 0; i < n_sessions; i++) {

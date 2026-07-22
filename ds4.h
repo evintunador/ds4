@@ -279,11 +279,13 @@ typedef enum {
      * retried, batched or singleton. */
     DS4_BATCH_LANE_UNTOUCHED = 1,
     /* This lane caused the batch to be rejected before any state changed.
-     * Its session state is unchanged, but re-batching the same set will fail
-     * the same way; callers should STOP batching this lane (some causes,
-     * e.g. the lane-local FFN path requirement, persist for many steps) and
-     * fall back to ds4_session_eval() for it, which errors lane-locally if
-     * the cause was real (e.g. a compressed-KV grow allocation failure). */
+     * Its session state is unchanged.  Deterministic causes (validation, the
+     * lane-local FFN path requirement) will reject the same set again and
+     * can persist for many steps; allocation-failure causes depend on
+     * memory pressure and may clear.  Callers should stop batching the lane
+     * for a while and fall back to ds4_session_eval() for it, which errors
+     * lane-locally if the cause was real (e.g. a compressed-KV grow
+     * allocation failure), then may re-probe batching later. */
     DS4_BATCH_LANE_REJECTED = 2,
     /* An in-flight backend failure left the lane's state unrecoverable; the
      * session has been invalidated and must be re-synced before reuse. */

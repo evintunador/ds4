@@ -4432,6 +4432,15 @@ static void print_eval_report(const eval_ui *ui, int ncases, int passed, int fai
 }
 
 int main(int argc, char **argv) {
+    /* Refuse outright rather than warn: eval outputs feed pinned baselines,
+     * and a leftover injection variable in the shell would silently corrupt
+     * them (the engine rejects/fails batched evals on purpose while set). */
+    if (getenv("DS4_TEST_DECODE_BATCH_FAIL")) {
+        fprintf(stderr,
+                "ds4-eval: DS4_TEST_DECODE_BATCH_FAIL is set — decode fault "
+                "injection would corrupt eval results.  Unset it and re-run.\n");
+        return 2;
+    }
     eval_config cfg = parse_options(argc, argv);
     if (cfg.self_test_extractors) return run_extractor_self_tests();
     if (cfg.regrade_trace_path) return regrade_trace_file(cfg.regrade_trace_path);

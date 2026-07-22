@@ -15,12 +15,16 @@ telemetry contracts:
   sticky    one SESSION persistently
             rejected (emulates the
             lane-local FFN path case)-> all succeed, texts byte-identical,
-                                       batch_lane_rejects == 1 (the lane is
-                                       excluded once, not re-rejected every
-                                       step) and batch_steps keeps growing
-                                       (survivors still batch) — this is the
-                                       regression test for the
-                                       reject-thrash/serial-degradation bug
+                                       batch_lane_rejects stays tiny (one
+                                       exclusion plus at most one periodic
+                                       re-probe per 64-step window — NOT one
+                                       per generated token) and batch_steps
+                                       keeps growing (survivors still
+                                       batch) — this is the regression test
+                                       for the reject-thrash/serial-
+                                       degradation bug; also asserts the
+                                       batch_excluded_now gauge returns to 0
+                                       once every lane has retired
   solo      culprit's singleton
             fallback also fails     -> exactly one request errors, survivors
                                        byte-identical to baseline
@@ -160,10 +164,14 @@ def main():
         check(r["ok"], f"sticky req{i} completes")
         check(r["text"] == base[i]["text"], f"sticky req{i} text byte-identical to baseline")
     rejects = slots.get("batch_lane_rejects", -1)
-    check(rejects == 1,
-          f"sticky: culprit excluded after ONE reject, not re-rejected per step (rejects={rejects})")
+    # 96 tokens / 64-step re-probe window => 1 exclusion + at most ~2 re-probe
+    # rejects.  The pre-fix thrash was one reject per generated token (~95).
+    check(1 <= rejects <= 4,
+          f"sticky: culprit excluded, not re-rejected per step (rejects={rejects})")
     check(slots.get("batch_steps", 0) >= 10,
           f"sticky: survivors kept batching (batch_steps={slots.get('batch_steps')})")
+    check(slots.get("batch_excluded_now", -1) == 0,
+          "sticky: exclusion gauge back to 0 after all lanes retired")
 
     print("=== solo: culprit's singleton fallback also fails ===")
     with Server(args, "1:1:solo") as srv:

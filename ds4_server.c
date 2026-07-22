@@ -7766,16 +7766,25 @@ struct server {
     FILE *trace;
     pthread_mutex_t trace_mu;
     uint64_t trace_seq;
-    /* Batched-decode recovery telemetry: worker-thread writes, exported by
-     * /v1/slots with the same advisory-snapshot semantics as the other
-     * counters (reads may observe mid-update values).  A live server that is
-     * quietly losing its batching win to rejected lanes shows up here rather
-     * than as unexplained throughput loss. */
+    /* Batched-decode recovery telemetry: worker-thread writes, /v1/slots
+     * reads from HTTP threads.  Accessed only through the relaxed-atomic
+     * BATCH_COUNTER_* helpers below — these fields exist to be consumed by
+     * the gateway's admission policy, so the cross-thread access is made
+     * well-defined now rather than after a consumer grows around a race.
+     * A live server quietly losing its batching win to rejected lanes shows
+     * up here rather than as unexplained throughput loss. */
     uint64_t batch_steps;              /* successful >=2-lane batched evals  */
-    uint64_t batch_lane_rejects;       /* lanes excluded after a rejection   */
+    uint64_t batch_lane_rejects;       /* lane exclusions after a rejection  */
     uint64_t batch_solo_fallbacks;     /* singleton evals taken on failure   */
     uint64_t batch_inflight_failures;  /* whole-batch in-flight failures     */
+    uint64_t batch_excluded_now;       /* gauge: lanes currently excluded    */
 };
+
+/* Relaxed is sufficient: each field is an independent statistic, no reader
+ * infers ordering between them. */
+#define BATCH_COUNTER_ADD(field) __atomic_add_fetch(&(field), 1u, __ATOMIC_RELAXED)
+#define BATCH_COUNTER_SUB(field) __atomic_sub_fetch(&(field), 1u, __ATOMIC_RELAXED)
+#define BATCH_COUNTER_READ(field) __atomic_load_n(&(field), __ATOMIC_RELAXED)
 
 /* Jobs are stack-owned by the client thread.  The worker signals completion
  * after the response has been written, so request data and the socket remain
@@ -9554,11 +9563,19 @@ typedef struct {
     bool cleanup_done;
     /* Set when a batched eval rejected this lane.  Rejection causes can
      * persist for many steps (e.g. the lane-local FFN path requirement), so
-     * a rejected lane is excluded from every later batch of this request and
-     * decodes singleton alongside — otherwise one such lane would re-poison
-     * each gather and quietly degrade the whole batch to serial. */
+     * a rejected lane is excluded from later batches and decodes singleton
+     * alongside — otherwise one such lane would re-poison each gather and
+     * quietly degrade the whole batch to serial.  Exclusion is NOT
+     * permanent: after GENERATION_BATCH_REPROBE_STEPS singleton steps the
+     * lane re-enters one gather, so a transient cause (allocator pressure,
+     * an FFN-path condition that flipped back off) does not cost the rest
+     * of a long generation its batching win; a persistent cause is simply
+     * re-rejected, one failed gather per window. */
     bool batch_excluded;
+    int batch_excluded_steps;
 } generation_lane;
+
+#define GENERATION_BATCH_REPROBE_STEPS 64
 
 static void generation_decode_state_init(
         generation_decode_state *d, server *s, job *j) {
@@ -11517,6 +11534,7 @@ static bool generation_lane_admit(server *s, generation_lane *lane, job *j) {
 }
 
 static void generation_lane_signal(server *s, generation_lane *lane) {
+    if (lane->batch_excluded) BATCH_COUNTER_SUB(s->batch_excluded_now);
     if (lane->slot) {
         server_bind_slot(s, lane->slot);
         lane->slot->reserved = false;
@@ -11598,8 +11616,15 @@ static void *worker_main(void *arg) {
                 continue;
             }
             if (lane->batch_excluded) {
-                solo_lane[nsolo++] = i;
-                continue;
+                if (++lane->batch_excluded_steps <
+                        GENERATION_BATCH_REPROBE_STEPS) {
+                    solo_lane[nsolo++] = i;
+                    continue;
+                }
+                /* Re-probe window elapsed: let the lane try one gather. */
+                lane->batch_excluded = false;
+                lane->batch_excluded_steps = 0;
+                BATCH_COUNTER_SUB(s->batch_excluded_now);
             }
             eval_lane[neval] = i;
             eval_session[neval] = lane->slot->session;
@@ -11628,12 +11653,12 @@ static void *worker_main(void *arg) {
                 }
                 for (int k = 0; k < neval; k++) {
                     if (lane_status[k] == DS4_BATCH_LANE_FAILED) {
-                        s->batch_inflight_failures++;
+                        BATCH_COUNTER_ADD(s->batch_inflight_failures);
                         break;
                     }
                 }
             } else {
-                s->batch_steps++;
+                BATCH_COUNTER_ADD(s->batch_steps);
             }
             for (int k = 0; k < neval; k++) {
                 generation_lane *lane = &lanes[eval_lane[k]];
@@ -11663,9 +11688,11 @@ static void *worker_main(void *arg) {
                 }
                 if (lane_status[k] == DS4_BATCH_LANE_REJECTED) {
                     lane->batch_excluded = true;
-                    s->batch_lane_rejects++;
+                    lane->batch_excluded_steps = 0;
+                    BATCH_COUNTER_ADD(s->batch_lane_rejects);
+                    BATCH_COUNTER_ADD(s->batch_excluded_now);
                 }
-                s->batch_solo_fallbacks++;
+                BATCH_COUNTER_ADD(s->batch_solo_fallbacks);
                 server_bind_slot(s, lane->slot);
                 if (generation_lane_eval_pending_single(
                         s, lane->request_job, d) != GENERATION_DECODE_ACTIVE) {
@@ -11914,14 +11941,16 @@ static bool send_slots(server *s, int fd) {
                    "\"phys_footprint_bytes\":%llu,"
                    "\"batch_steps\":%llu,\"batch_lane_rejects\":%llu,"
                    "\"batch_solo_fallbacks\":%llu,"
-                   "\"batch_inflight_failures\":%llu,\"slots\":[",
+                   "\"batch_inflight_failures\":%llu,"
+                   "\"batch_excluded_now\":%llu,\"slots\":[",
                s->nslots, s->ctx_size, batching ? "true" : "false",
                generation_worker_capacity(batching, s->nslots),
                (unsigned long long)server_phys_footprint_bytes(),
-               (unsigned long long)s->batch_steps,
-               (unsigned long long)s->batch_lane_rejects,
-               (unsigned long long)s->batch_solo_fallbacks,
-               (unsigned long long)s->batch_inflight_failures);
+               (unsigned long long)BATCH_COUNTER_READ(s->batch_steps),
+               (unsigned long long)BATCH_COUNTER_READ(s->batch_lane_rejects),
+               (unsigned long long)BATCH_COUNTER_READ(s->batch_solo_fallbacks),
+               (unsigned long long)BATCH_COUNTER_READ(s->batch_inflight_failures),
+               (unsigned long long)BATCH_COUNTER_READ(s->batch_excluded_now));
     pthread_mutex_lock(&s->tool_mu);
     for (int i = 0; i < s->nslots; i++) {
         session_slot *sl = &s->slots[i];

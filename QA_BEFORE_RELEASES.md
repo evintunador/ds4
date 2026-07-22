@@ -113,8 +113,17 @@ from timing runs, and record hardware and thermal conditions for timing.
   injected failure mode, HTTP-visible blast radius, byte-identical survivor
   outputs vs an uninjected baseline, and the /v1/slots batch_* recovery
   counters — including the sticky-rejection regression (a persistently
-  rejected lane must be excluded once and decode singleton alongside, never
-  degrade the whole batch to serial).
+  rejected lane must be excluded — re-probed once per 64-step window, never
+  once per token — and decode singleton alongside, never degrade the whole
+  batch to serial).
+- Known coverage gap (deliberate): no test drives a REAL compressed-KV grow
+  allocation failure through metal_graph_grow_comp's rollback — the "grow"
+  injection fires just before the real pre-grow loop.  The rollback's
+  transactionality (alloc-all-new -> copy -> swap; failure frees new
+  buffers, old stay live) rests on code review; injecting real GPU
+  allocation failures would mean instrumenting ds4_gpu_tensor_alloc, judged
+  riskier than the coverage it buys.  Revisit if that allocator grows a
+  test seam for other reasons.
 - Run the balanced-order timings (not the default correctness suite):
   `./ds4_test --metal-session-batch-timing` and
   `./ds4_test --metal-shared-gate-up-batch-timing`.
