@@ -11588,22 +11588,39 @@ static void *worker_main(void *arg) {
 
         if (neval >= 2) {
             char batch_err[160] = {0};
-            const int failed = ds4_session_eval_batch(eval_session, eval_token,
-                                                       (uint32_t)neval,
-                                                       batch_err,
-                                                       sizeof(batch_err));
+            ds4_batch_lane_status lane_status[8];
+            const int failed = ds4_session_eval_batch_status(
+                    eval_session, eval_token, (uint32_t)neval, lane_status,
+                    batch_err, sizeof(batch_err));
             for (int k = 0; k < neval; k++) {
                 generation_lane *lane = &lanes[eval_lane[k]];
                 generation_decode_state *d = &lane->decode;
-                if (failed) {
+                if (!failed) {
+                    d->toks[0] = d->pending_token;
+                    d->ntok = 1;
+                    continue;
+                }
+                /* Lane-local recovery.  Only an invalidated lane
+                 * (DS4_BATCH_LANE_FAILED, in-flight backend failure) must
+                 * error.  Every other failure is pre-flight and mutates
+                 * nothing, so evaluate the untouched lanes through the
+                 * singleton path — bitwise identical to the batched step by
+                 * the parity contract — this iteration.  A REJECTED culprit
+                 * takes the same singleton fallback: if its cause was real
+                 * (e.g. comp-KV grow allocation failure) the singleton eval
+                 * fails too and only that lane errors. */
+                if (lane_status[k] == DS4_BATCH_LANE_FAILED) {
                     d->finish = "error";
                     d->ntok = 0;
                     snprintf(d->err, sizeof(d->err), "%s",
                              batch_err[0] ? batch_err : "batched decode failed");
                     lane->phase = GENERATION_LANE_FINALIZE;
-                } else {
-                    d->toks[0] = d->pending_token;
-                    d->ntok = 1;
+                    continue;
+                }
+                server_bind_slot(s, lane->slot);
+                if (generation_lane_eval_pending_single(
+                        s, lane->request_job, d) != GENERATION_DECODE_ACTIVE) {
+                    lane->phase = GENERATION_LANE_FINALIZE;
                 }
             }
         } else if (neval == 1) {

@@ -268,6 +268,33 @@ int ds4_session_eval(ds4_session *s, int token, char *err, size_t errlen);
 bool ds4_engine_decode_batch_supported(const ds4_engine *e);
 int ds4_session_eval_batch(ds4_session *const *sessions, const int *tokens,
                            uint32_t n_sessions, char *err, size_t errlen);
+/* Per-lane outcome of a batched decode step.  Every failure that can occur
+ * before the shared Metal command batch is submitted mutates NOTHING, so it
+ * is attributable to one lane while the rest stay coherent; only an in-flight
+ * backend failure (command-buffer error after submission) taints every lane. */
+typedef enum {
+    /* The lane's token was evaluated and committed. */
+    DS4_BATCH_LANE_OK = 0,
+    /* The lane was not evaluated; its session state is unchanged.  It may be
+     * retried, batched or singleton. */
+    DS4_BATCH_LANE_UNTOUCHED = 1,
+    /* This lane caused the batch to be rejected before any state changed.
+     * Its session state is unchanged, but re-batching the same set will fail
+     * the same way; callers should fall back to ds4_session_eval() for it
+     * (which errors lane-locally if the cause was real, e.g. a compressed-KV
+     * grow allocation failure). */
+    DS4_BATCH_LANE_REJECTED = 2,
+    /* An in-flight backend failure left the lane's state unrecoverable; the
+     * session has been invalidated and must be re-synced before reuse. */
+    DS4_BATCH_LANE_FAILED = 3,
+} ds4_batch_lane_status;
+/* ds4_session_eval_batch with per-lane failure attribution.  lane_status may
+ * be NULL; when given it must hold n_sessions entries and is always fully
+ * written.  Returns 0 iff every lane is DS4_BATCH_LANE_OK. */
+int ds4_session_eval_batch_status(ds4_session *const *sessions, const int *tokens,
+                                  uint32_t n_sessions,
+                                  ds4_batch_lane_status *lane_status,
+                                  char *err, size_t errlen);
 int ds4_session_eval_speculative_argmax(ds4_session *s, int first_token,
                                         int max_tokens, int eos_token,
                                         int *accepted, int accepted_cap,

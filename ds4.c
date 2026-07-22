@@ -20314,14 +20314,11 @@ static bool metal_graph_eval_batch_to_output_norm(
     const uint64_t shared_dim = weights->layer[0].ffn_gate_shexp->dim[1];
     const uint64_t ffn_row_bytes = (uint64_t)DS4_N_EMBD * sizeof(float);
 
-    /* Continuous-batching decode: each lane's per-slot comp caches can each
-     * append one row this step.  Pre-grow every lane at this synchronized
-     * boundary before the shared store batch opens (this is the path whose
-     * full-ctx per-slot comp footprint tripped the batching watchdog). */
-    for (uint32_t lane = 0; lane < n_lanes; lane++) {
-        if (!metal_graph_grow_comp_decode(graphs[lane])) return false;
-    }
-
+    /* Comp-cache pre-grow happens in ds4_session_eval_batch_status() before
+     * this function is entered, so that a grow allocation failure stays a
+     * lane-attributable pre-flight rejection.  From here on, any failure
+     * taints the whole batch: the shared command buffers interleave every
+     * lane's cache-mutating stages. */
     bool ok = ds4_gpu_begin_commands() != 0;
     for (uint32_t lane = 0; ok && lane < n_lanes; lane++) {
         ok = ds4_gpu_embed_token_hc_tensor(
@@ -28265,7 +28262,53 @@ static int ds4_session_eval_internal(ds4_session *s, int token, bool probe_mtp,
 #endif
 }
 
+/* Deterministic failure injection for the lane-local recovery referee:
+ * DS4_TEST_DECODE_BATCH_FAIL="<lane>:<step>[:<mode>]" fails the <step>-th
+ * batched eval observed while the variable is set (1-based; 0 means every
+ * batched eval) as if <lane> were responsible.  mode "grow" (the default)
+ * mimics a pre-flight comp-KV grow allocation failure: the lane is rejected
+ * and NO state moves anywhere.  mode "solo" does the same and additionally
+ * fails that session's next singleton eval, so a caller's full
+ * reject-then-singleton fallback chain can be exercised end to end.  mode
+ * "inflight" mimics a Metal command-buffer failure after submission: every
+ * lane is invalidated.  Test-only; the variable must never be set on a
+ * production server. */
+static ds4_session *g_decode_batch_fail_solo_session;
+
+#if !defined(DS4_NO_GPU) && defined(__APPLE__)
+static uint32_t g_decode_batch_fail_calls;
+
+static bool decode_batch_fail_injection(ds4_session *const *sessions,
+                                        uint32_t n_sessions,
+                                        uint32_t *lane_out,
+                                        bool *inflight_out) {
+    const char *spec = getenv("DS4_TEST_DECODE_BATCH_FAIL");
+    if (!spec || !spec[0]) return false;
+    char *end = NULL;
+    const unsigned long lane = strtoul(spec, &end, 10);
+    if (end == spec || *end != ':') return false;
+    const char *p = end + 1;
+    const unsigned long step = strtoul(p, &end, 10);
+    if (end == p) return false;
+    const char *mode = *end == ':' ? end + 1 : "grow";
+    g_decode_batch_fail_calls++;
+    if (step != 0 && g_decode_batch_fail_calls != (uint32_t)step) return false;
+    if (lane >= n_sessions) return false;
+    *lane_out = (uint32_t)lane;
+    *inflight_out = strcmp(mode, "inflight") == 0;
+    if (strcmp(mode, "solo") == 0) {
+        g_decode_batch_fail_solo_session = sessions[lane];
+    }
+    return true;
+}
+#endif
+
 int ds4_session_eval(ds4_session *s, int token, char *err, size_t errlen) {
+    if (s && g_decode_batch_fail_solo_session == s) {
+        g_decode_batch_fail_solo_session = NULL;
+        if (errlen) snprintf(err, errlen, "injected singleton eval failure");
+        return 1;
+    }
     return ds4_session_eval_internal(s, token, true, err, errlen);
 }
 
@@ -28300,12 +28343,34 @@ int ds4_session_eval_batch(ds4_session *const *sessions,
                            uint32_t n_sessions,
                            char *err,
                            size_t errlen) {
+    return ds4_session_eval_batch_status(sessions, tokens, n_sessions, NULL,
+                                         err, errlen);
+}
+
+int ds4_session_eval_batch_status(ds4_session *const *sessions,
+                                  const int *tokens,
+                                  uint32_t n_sessions,
+                                  ds4_batch_lane_status *lane_status,
+                                  char *err,
+                                  size_t errlen) {
+    if (lane_status) {
+        for (uint32_t i = 0; i < n_sessions && i < 8u; i++) {
+            lane_status[i] = DS4_BATCH_LANE_UNTOUCHED;
+        }
+    }
     if (!sessions || !tokens || n_sessions == 0 || n_sessions > 8) {
         if (errlen) snprintf(err, errlen, "invalid decode batch");
         return 1;
     }
     if (n_sessions == 1) {
-        return ds4_session_eval(sessions[0], tokens[0], err, errlen);
+        if (ds4_session_eval(sessions[0], tokens[0], err, errlen) != 0) {
+            /* A failed Metal singleton decode marks the checkpoint invalid,
+             * so report the conservative status. */
+            if (lane_status) lane_status[0] = DS4_BATCH_LANE_FAILED;
+            return 1;
+        }
+        if (lane_status) lane_status[0] = DS4_BATCH_LANE_OK;
+        return 0;
     }
 
     ds4_session *first = sessions[0];
@@ -28330,11 +28395,13 @@ int ds4_session_eval_batch(ds4_session *const *sessions,
             !s->checkpoint_valid || s->checkpoint.len < 0 ||
             s->checkpoint.len >= s->ctx_size || tokens[i] < 0 ||
             tokens[i] >= e->vocab.n_vocab) {
+            if (lane_status) lane_status[i] = DS4_BATCH_LANE_REJECTED;
             if (errlen) snprintf(err, errlen, "invalid decode batch lane %u", i);
             return 1;
         }
         for (uint32_t j = 0; j < i; j++) {
             if (sessions[j] == s) {
+                if (lane_status) lane_status[i] = DS4_BATCH_LANE_REJECTED;
                 if (errlen) snprintf(err, errlen, "decode batch contains duplicate session lane %u", i);
                 return 1;
             }
@@ -28344,6 +28411,7 @@ int ds4_session_eval_batch(ds4_session *const *sessions,
                         &s->graph, &e->weights.layer[il]) ||
                 metal_graph_needs_ffn_out(
                         &s->graph, il, (uint32_t)s->checkpoint.len)) {
+                if (lane_status) lane_status[i] = DS4_BATCH_LANE_REJECTED;
                 if (errlen) snprintf(err, errlen,
                                     "decode batch lane %u requires a lane-local FFN path",
                                     i);
@@ -28434,6 +28502,43 @@ int ds4_session_eval_batch(ds4_session *const *sessions,
         work->cap = 8;
     }
 
+    {
+        uint32_t fail_lane = 0;
+        bool fail_inflight = false;
+        if (decode_batch_fail_injection(sessions, n_sessions,
+                                        &fail_lane, &fail_inflight)) {
+            if (fail_inflight) {
+                for (uint32_t i = 0; i < n_sessions; i++) {
+                    ds4_session_invalidate(sessions[i]);
+                    if (lane_status) lane_status[i] = DS4_BATCH_LANE_FAILED;
+                }
+                if (errlen) snprintf(err, errlen,
+                                     "injected in-flight decode batch failure");
+                return 1;
+            }
+            if (lane_status) lane_status[fail_lane] = DS4_BATCH_LANE_REJECTED;
+            if (errlen) snprintf(err, errlen,
+                                 "injected decode batch lane %u failure",
+                                 fail_lane);
+            return 1;
+        }
+    }
+
+    /* Continuous-batching decode: each lane's per-slot comp caches can each
+     * append one row this step.  Pre-grow every lane at this synchronized
+     * boundary, before any shared command batch opens: a failed grow is
+     * transactional (the old buffers stay live), so the offending lane is
+     * merely rejected here and NO lane's state has moved. */
+    for (uint32_t i = 0; i < n_sessions; i++) {
+        if (!metal_graph_grow_comp_decode(&sessions[i]->graph)) {
+            if (lane_status) lane_status[i] = DS4_BATCH_LANE_REJECTED;
+            if (errlen) snprintf(err, errlen,
+                                 "decode batch lane %u compressed-KV grow failed",
+                                 i);
+            return 1;
+        }
+    }
+
     ds4_gpu_graph *graphs[8];
     uint32_t positions[8];
     for (uint32_t i = 0; i < n_sessions; i++) {
@@ -28443,7 +28548,10 @@ int ds4_session_eval_batch(ds4_session *const *sessions,
     if (!metal_graph_eval_batch_to_output_norm(work, graphs, &e->model,
                                                 &e->weights, tokens, positions,
                                                 n_sessions)) {
-        for (uint32_t i = 0; i < n_sessions; i++) ds4_session_invalidate(sessions[i]);
+        for (uint32_t i = 0; i < n_sessions; i++) {
+            ds4_session_invalidate(sessions[i]);
+            if (lane_status) lane_status[i] = DS4_BATCH_LANE_FAILED;
+        }
         if (errlen) snprintf(err, errlen, "Metal layer-major decode batch failed");
         return 1;
     }
@@ -28477,7 +28585,10 @@ int ds4_session_eval_batch(ds4_session *const *sessions,
                                  logits_row_bytes) != 0;
     }
     if (!ok) {
-        for (uint32_t i = 0; i < n_sessions; i++) ds4_session_invalidate(sessions[i]);
+        for (uint32_t i = 0; i < n_sessions; i++) {
+            ds4_session_invalidate(sessions[i]);
+            if (lane_status) lane_status[i] = DS4_BATCH_LANE_FAILED;
+        }
         if (errlen) snprintf(err, errlen, "Metal decode batch output projection failed");
         return 1;
     }
@@ -28486,6 +28597,7 @@ int ds4_session_eval_batch(ds4_session *const *sessions,
         token_vec_push(&sessions[i]->checkpoint, tokens[i]);
         sessions[i]->checkpoint_valid = true;
         sessions[i]->mtp_draft_valid = false;
+        if (lane_status) lane_status[i] = DS4_BATCH_LANE_OK;
     }
     return 0;
 #endif

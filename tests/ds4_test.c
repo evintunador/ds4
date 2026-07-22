@@ -3215,15 +3215,18 @@ static bool test_metal_batch_compare_step(
  * to the API validation unit layer. */
 static bool test_metal_batch_preflight_rejections(test_metal_batch_fixture *f) {
     char err[160] = {0};
+    ds4_batch_lane_status st[2];
     int token0 = ds4_session_argmax(f->session[0]);
     int token1 = ds4_session_argmax(f->session[1]);
 
     ds4_session *duplicate[2] = {f->session[0], f->session[0]};
     int duplicate_tokens[2] = {token0, token0};
     const int duplicate_pos = ds4_session_pos(f->session[0]);
-    TEST_ASSERT(ds4_session_eval_batch(duplicate, duplicate_tokens, 2,
-                                       err, sizeof(err)) != 0);
+    TEST_ASSERT(ds4_session_eval_batch_status(duplicate, duplicate_tokens, 2,
+                                              st, err, sizeof(err)) != 0);
     TEST_ASSERT(ds4_session_pos(f->session[0]) == duplicate_pos);
+    TEST_ASSERT(st[0] == DS4_BATCH_LANE_UNTOUCHED);
+    TEST_ASSERT(st[1] == DS4_BATCH_LANE_REJECTED);
 
     ds4_session_invalidate(f->session[0]);
     ds4_session *invalid[2] = {f->session[0], f->session[1]};
@@ -3231,10 +3234,12 @@ static bool test_metal_batch_preflight_rejections(test_metal_batch_fixture *f) {
     const int invalid_pos0 = ds4_session_pos(f->session[0]);
     const int invalid_pos1 = ds4_session_pos(f->session[1]);
     err[0] = '\0';
-    TEST_ASSERT(ds4_session_eval_batch(invalid, invalid_tokens, 2,
-                                       err, sizeof(err)) != 0);
+    TEST_ASSERT(ds4_session_eval_batch_status(invalid, invalid_tokens, 2,
+                                              st, err, sizeof(err)) != 0);
     TEST_ASSERT(ds4_session_pos(f->session[0]) == invalid_pos0);
     TEST_ASSERT(ds4_session_pos(f->session[1]) == invalid_pos1);
+    TEST_ASSERT(st[0] == DS4_BATCH_LANE_REJECTED);
+    TEST_ASSERT(st[1] == DS4_BATCH_LANE_UNTOUCHED);
 
     return test_metal_batch_restore(f->session[0], &f->base[0],
                                     "invalid preflight reset") &&
@@ -3940,6 +3945,265 @@ cleanup:
     ds4_session_snapshot_free(&f.base[0]);
     free(f.reference);
 }
+
+/* Lane-local failure recovery referee (DS4_TEST_DECODE_BATCH_FAIL injection).
+ *
+ * Proves the blast-radius contract of ds4_session_eval_batch_status(): an
+ * injected failure attributed to lane k errors ONLY lane k, and every other
+ * lane's logits and state stay BITWISE identical to a run without the
+ * injection.  The recovery emulated here is exactly the server worker-loop
+ * policy: FAILED lanes error, everything else falls back to a singleton eval
+ * of the already-sampled pending token, and the culprit retires while the
+ * survivors keep batching. */
+#define TEST_FAULT_LANES 4u
+#define TEST_FAULT_STEPS 4u
+#define TEST_FAULT_FAIL_STEP 2u   /* 0-based reference step of the injection */
+#define TEST_FAULT_FAIL_LANE 1u   /* batch-relative culprit lane */
+
+static void test_metal_session_batch_fault_referee(void) {
+    ds4_engine *engine = test_get_engine(false);
+    if (!engine) return;
+    if (!ds4_engine_decode_batch_supported(engine)) {
+        fprintf(stderr,
+                "ds4-test: metal-session-batch-fault skipped (requires supported non-streaming Metal batch engine with MTP disabled)\n");
+        return;
+    }
+    unsetenv("DS4_TEST_DECODE_BATCH_FAIL");
+
+    const int vocab = ds4_engine_vocab_size(engine);
+    TEST_ASSERT(vocab > 0);
+    if (vocab <= 0) return;
+
+    ds4_session *session[TEST_FAULT_LANES] = {0};
+    ds4_session_snapshot base[TEST_FAULT_LANES] = {0};
+    int ref_tokens[TEST_FAULT_STEPS][TEST_FAULT_LANES];
+    float *ref = malloc((size_t)TEST_FAULT_STEPS * TEST_FAULT_LANES *
+                        (size_t)vocab * sizeof(*ref));
+    float *got = malloc((size_t)vocab * sizeof(*got));
+    TEST_ASSERT(ref != NULL && got != NULL);
+    if (!ref || !got) goto cleanup;
+
+    static const char *subjects[TEST_FAULT_LANES] = {
+        "quartz", "raven", "sable", "tundra",
+    };
+    char err[160] = {0};
+    bool ready = true;
+    for (uint32_t i = 0; i < TEST_FAULT_LANES && ready; i++) {
+        TEST_ASSERT(ds4_session_create(&session[i], engine, 256) == 0);
+        if (!session[i]) { ready = false; break; }
+        char prompt_text[512];
+        int used = snprintf(prompt_text, sizeof(prompt_text),
+                            "Return the word %s and then its index %u. Context markers:",
+                            subjects[i], i);
+        for (uint32_t r = 0; r <= i && used > 0 && used < (int)sizeof(prompt_text); r++) {
+            used += snprintf(prompt_text + used, sizeof(prompt_text) - (size_t)used,
+                             " %s-%u", subjects[i], r);
+        }
+        ds4_tokens prompt = {0};
+        ds4_encode_chat_prompt(engine, "", prompt_text, DS4_THINK_NONE, &prompt);
+        TEST_ASSERT(prompt.len > 0 && prompt.len < 240);
+        if (prompt.len <= 0 || prompt.len >= 240 ||
+            ds4_session_sync(session[i], &prompt, err, sizeof(err)) != 0 ||
+            ds4_session_save_snapshot(session[i], &base[i], err, sizeof(err)) != 0) {
+            fprintf(stderr, "ds4-test: fault referee lane %u fixture failed: %s\n",
+                    i, err);
+            TEST_ASSERT(false);
+            ready = false;
+        }
+        ds4_tokens_free(&prompt);
+    }
+    if (!ready) goto cleanup;
+
+    /* Reference: TEST_FAULT_STEPS clean batched steps over all lanes,
+     * recording each lane's argmax continuation and full logits. */
+    for (uint32_t step = 0; ready && step < TEST_FAULT_STEPS; step++) {
+        ds4_session *lanes[TEST_FAULT_LANES];
+        int tokens[TEST_FAULT_LANES];
+        ds4_batch_lane_status st[TEST_FAULT_LANES];
+        for (uint32_t b = 0; b < TEST_FAULT_LANES; b++) {
+            lanes[b] = session[b];
+            tokens[b] = ds4_session_argmax(session[b]);
+            ref_tokens[step][b] = tokens[b];
+        }
+        if (ds4_session_eval_batch_status(lanes, tokens, TEST_FAULT_LANES,
+                                          st, err, sizeof(err)) != 0) {
+            fprintf(stderr, "ds4-test: fault referee reference step %u failed: %s\n",
+                    step, err);
+            TEST_ASSERT(false);
+            ready = false;
+            break;
+        }
+        for (uint32_t b = 0; b < TEST_FAULT_LANES; b++) {
+            TEST_ASSERT(st[b] == DS4_BATCH_LANE_OK);
+            float *dst = ref + ((size_t)step * TEST_FAULT_LANES + b) * (size_t)vocab;
+            TEST_ASSERT(ds4_session_copy_logits(session[b], dst, vocab) == vocab);
+        }
+    }
+    if (!ready) goto cleanup;
+
+    for (uint32_t i = 0; i < TEST_FAULT_LANES && ready; i++) {
+        ready = test_metal_batch_restore(session[i], &base[i], "fault base reset");
+    }
+    if (!ready) goto cleanup;
+
+    /* Injected run, "solo" mode: the third batched call while the variable is
+     * set (== reference step TEST_FAULT_FAIL_STEP) rejects the culprit lane,
+     * whose singleton fallback then also fails — the full real-failure chain.
+     * Survivors must match the reference bitwise at every step, through the
+     * fallback step and the shrunken batch afterwards. */
+    TEST_ASSERT(setenv("DS4_TEST_DECODE_BATCH_FAIL", "1:3:solo", 1) == 0);
+    {
+        ds4_session *act[TEST_FAULT_LANES];
+        uint32_t act_id[TEST_FAULT_LANES];
+        uint32_t n_act = TEST_FAULT_LANES;
+        for (uint32_t b = 0; b < TEST_FAULT_LANES; b++) {
+            act[b] = session[b];
+            act_id[b] = b;
+        }
+        for (uint32_t step = 0; ready && step < TEST_FAULT_STEPS; step++) {
+            int tokens[TEST_FAULT_LANES];
+            int pos_before[TEST_FAULT_LANES];
+            ds4_batch_lane_status st[TEST_FAULT_LANES];
+            for (uint32_t b = 0; b < n_act; b++) {
+                tokens[b] = ds4_session_argmax(act[b]);
+                TEST_ASSERT(tokens[b] == ref_tokens[step][act_id[b]]);
+                pos_before[b] = ds4_session_pos(act[b]);
+            }
+            err[0] = '\0';
+            const int rc = ds4_session_eval_batch_status(act, tokens, n_act,
+                                                         st, err, sizeof(err));
+            if (step == TEST_FAULT_FAIL_STEP) {
+                TEST_ASSERT(rc != 0);
+                for (uint32_t b = 0; b < n_act; b++) {
+                    TEST_ASSERT(st[b] == (b == TEST_FAULT_FAIL_LANE ?
+                                          DS4_BATCH_LANE_REJECTED :
+                                          DS4_BATCH_LANE_UNTOUCHED));
+                    TEST_ASSERT(ds4_session_pos(act[b]) == pos_before[b]);
+                }
+                /* Server-policy fallback: singleton eval for every
+                 * non-FAILED lane; the culprit errors lane-locally. */
+                for (uint32_t b = 0; ready && b < n_act; b++) {
+                    err[0] = '\0';
+                    const int src = ds4_session_eval(act[b], tokens[b],
+                                                     err, sizeof(err));
+                    if (b == TEST_FAULT_FAIL_LANE) {
+                        TEST_ASSERT(src != 0);
+                        TEST_ASSERT(ds4_session_pos(act[b]) == pos_before[b]);
+                        continue;
+                    }
+                    TEST_ASSERT(src == 0);
+                    if (src != 0) { ready = false; break; }
+                    const float *want = ref +
+                        ((size_t)step * TEST_FAULT_LANES + act_id[b]) * (size_t)vocab;
+                    TEST_ASSERT(ds4_session_copy_logits(act[b], got, vocab) == vocab);
+                    TEST_ASSERT(memcmp(got, want, (size_t)vocab * sizeof(*got)) == 0);
+                }
+                /* Retire the culprit, as the server does when the lane's
+                 * request finalizes with an error. */
+                for (uint32_t b = TEST_FAULT_FAIL_LANE; b + 1u < n_act; b++) {
+                    act[b] = act[b + 1u];
+                    act_id[b] = act_id[b + 1u];
+                }
+                n_act--;
+            } else {
+                if (rc != 0) {
+                    fprintf(stderr,
+                            "ds4-test: fault referee injected-run step %u failed: %s\n",
+                            step, err);
+                    TEST_ASSERT(false);
+                    ready = false;
+                    break;
+                }
+                for (uint32_t b = 0; b < n_act; b++) {
+                    TEST_ASSERT(st[b] == DS4_BATCH_LANE_OK);
+                    const float *want = ref +
+                        ((size_t)step * TEST_FAULT_LANES + act_id[b]) * (size_t)vocab;
+                    TEST_ASSERT(ds4_session_copy_logits(act[b], got, vocab) == vocab);
+                    TEST_ASSERT(memcmp(got, want, (size_t)vocab * sizeof(*got)) == 0);
+                }
+            }
+        }
+        if (ready) {
+            fprintf(stderr,
+                    "ds4-test: fault referee: culprit lane isolated at step %u, "
+                    "%u survivors bitwise-identical across %u steps\n",
+                    TEST_FAULT_FAIL_STEP, n_act, TEST_FAULT_STEPS);
+        }
+    }
+    unsetenv("DS4_TEST_DECODE_BATCH_FAIL");
+    if (!ready) goto cleanup;
+
+    /* "grow" mode: a pre-flight rejection is stateless for every lane, the
+     * culprit included — after a spurious rejection all lanes recover through
+     * the singleton path with reference-identical logits. */
+    for (uint32_t i = 0; i < TEST_FAULT_LANES && ready; i++) {
+        ready = test_metal_batch_restore(session[i], &base[i], "fault grow reset");
+    }
+    if (ready) {
+        TEST_ASSERT(setenv("DS4_TEST_DECODE_BATCH_FAIL", "2:0:grow", 1) == 0);
+        ds4_session *lanes[TEST_FAULT_LANES];
+        int tokens[TEST_FAULT_LANES];
+        int pos_before[TEST_FAULT_LANES];
+        ds4_batch_lane_status st[TEST_FAULT_LANES];
+        for (uint32_t b = 0; b < TEST_FAULT_LANES; b++) {
+            lanes[b] = session[b];
+            tokens[b] = ds4_session_argmax(session[b]);
+            pos_before[b] = ds4_session_pos(session[b]);
+        }
+        err[0] = '\0';
+        TEST_ASSERT(ds4_session_eval_batch_status(lanes, tokens, TEST_FAULT_LANES,
+                                                  st, err, sizeof(err)) != 0);
+        unsetenv("DS4_TEST_DECODE_BATCH_FAIL");
+        for (uint32_t b = 0; b < TEST_FAULT_LANES; b++) {
+            TEST_ASSERT(st[b] == (b == 2u ? DS4_BATCH_LANE_REJECTED :
+                                            DS4_BATCH_LANE_UNTOUCHED));
+            TEST_ASSERT(ds4_session_pos(session[b]) == pos_before[b]);
+        }
+        for (uint32_t b = 0; ready && b < TEST_FAULT_LANES; b++) {
+            err[0] = '\0';
+            TEST_ASSERT(ds4_session_eval(session[b], tokens[b],
+                                         err, sizeof(err)) == 0);
+            const float *want = ref + (size_t)b * (size_t)vocab;  /* step 0 */
+            TEST_ASSERT(ds4_session_copy_logits(session[b], got, vocab) == vocab);
+            TEST_ASSERT(memcmp(got, want, (size_t)vocab * sizeof(*got)) == 0);
+        }
+    }
+    if (!ready) goto cleanup;
+
+    /* "inflight" mode: a post-submission backend failure taints every lane —
+     * all invalidated, all reported FAILED.  This is the one failure class
+     * whose blast radius is legitimately the whole batch. */
+    for (uint32_t i = 0; i < TEST_FAULT_LANES && ready; i++) {
+        ready = test_metal_batch_restore(session[i], &base[i], "fault inflight reset");
+    }
+    if (ready) {
+        TEST_ASSERT(setenv("DS4_TEST_DECODE_BATCH_FAIL", "0:0:inflight", 1) == 0);
+        ds4_session *lanes[TEST_FAULT_LANES];
+        int tokens[TEST_FAULT_LANES];
+        ds4_batch_lane_status st[TEST_FAULT_LANES];
+        for (uint32_t b = 0; b < TEST_FAULT_LANES; b++) {
+            lanes[b] = session[b];
+            tokens[b] = ds4_session_argmax(session[b]);
+        }
+        err[0] = '\0';
+        TEST_ASSERT(ds4_session_eval_batch_status(lanes, tokens, TEST_FAULT_LANES,
+                                                  st, err, sizeof(err)) != 0);
+        unsetenv("DS4_TEST_DECODE_BATCH_FAIL");
+        for (uint32_t b = 0; b < TEST_FAULT_LANES; b++) {
+            TEST_ASSERT(st[b] == DS4_BATCH_LANE_FAILED);
+            TEST_ASSERT(ds4_session_pos(session[b]) == 0);
+        }
+    }
+
+cleanup:
+    unsetenv("DS4_TEST_DECODE_BATCH_FAIL");
+    for (uint32_t i = 0; i < TEST_FAULT_LANES; i++) {
+        ds4_session_snapshot_free(&base[i]);
+        ds4_session_free(session[i]);
+    }
+    free(ref);
+    free(got);
+}
 #endif
 #endif
 
@@ -3975,6 +4239,7 @@ static const ds4_test_entry test_entries[] = {
     {"--metal-session-batch-timing", "metal-session-batch-timing", "thermally interleaved singleton/batch timing after exact referee (opt-in)", test_metal_session_batch_timing, true},
     {"--metal-shared-gate-up-batch-timing", "metal-shared-gate-up-batch-timing", "interleaved fused/decomposed shared gate/up full-batch timing (opt-in)", test_metal_shared_gate_up_batch_timing, true},
     {"--metal-session-batch-4k", "metal-session-batch-4k", "4K indexer-path singleton/batch full-logit referee (opt-in)", test_metal_session_batch_4k_referee, true},
+    {"--metal-session-batch-fault", "metal-session-batch-fault", "lane-local failure recovery referee: injected fault errors one lane, survivors bitwise-identical (opt-in)", test_metal_session_batch_fault_referee, true},
 #endif
 #endif
     {"--server", "server", "server parser/rendering/cache unit tests", test_server_unit_group, false},

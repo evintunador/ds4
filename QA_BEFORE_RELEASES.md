@@ -36,6 +36,13 @@ in this system.
   `make clean && make`.
 - Build CPU-only binaries as a compile check only:
   `make clean && make cpu`.
+  WARNING: `make cpu` overwrites the `ds4`/`ds4-server`/`ds4-eval` binaries
+  in place with CPU-only builds, and a later `make <target>` will NOT relink
+  them (the binary is newer than the unchanged Metal objects, so make says
+  "up to date").  A CPU `ds4-eval` silently fails the q1-q4 pinned-count gate
+  with plausible-looking PASSED lines at different token counts — check for
+  the `ds4: Metal device ...` banner before trusting any on-model run, and
+  `rm` the binaries (or `make clean && make`) after a CPU compile check.
 - Run whitespace checks before committing:
   `git diff --check`.
 - Confirm `./ds4 --help`, `./ds4-server --help`, and `./ds4-agent --help` render
@@ -94,8 +101,12 @@ from timing runs, and record hardware and thermal conditions for timing.
 - Build the relevant binaries: `make ds4-server ds4_test ds4-eval`.
 - Run isolated primitives and exact engine referees:
   `./ds4_test --metal-kernels`,
-  `./ds4_test --metal-session-batch`, and
-  `./ds4_test --metal-session-batch-4k`.
+  `./ds4_test --metal-session-batch`,
+  `./ds4_test --metal-session-batch-4k`, and
+  `./ds4_test --metal-session-batch-fault` (lane-local failure recovery: an
+  injected per-lane fault — `DS4_TEST_DECODE_BATCH_FAIL` — must error only
+  the culprit lane while every survivor's logits stay bitwise identical to
+  an uninjected run).
 - Run the balanced-order timings (not the default correctness suite):
   `./ds4_test --metal-session-batch-timing` and
   `./ds4_test --metal-shared-gate-up-batch-timing`.
