@@ -4273,6 +4273,187 @@ cleanup:
     free(ref);
     free(got);
 }
+
+#define TEST_INTERLEAVE_DECODE_LANES 3u
+
+typedef struct {
+    ds4_session *decode_lane[TEST_INTERLEAVE_DECODE_LANES];
+    uint32_t n_decode;
+    uint32_t fired;
+} test_interleave_yield_ctx;
+
+/* Mimics worker_prefill_yield()/worker_decode_round() (ds4_server.c): fires
+ * between chunks of the session under ds4_session_set_yield(), with no GPU
+ * command batch open, and drives real decode steps -- the same batched-eval
+ * entry point the server uses -- on other sessions before returning control
+ * to the chunk loop. */
+static void test_interleave_yield(void *ud, double last_chunk_seconds) {
+    (void)last_chunk_seconds;
+    test_interleave_yield_ctx *ctx = ud;
+    ctx->fired++;
+    if (ctx->n_decode == 0) return;
+    int tokens[TEST_INTERLEAVE_DECODE_LANES];
+    for (uint32_t i = 0; i < ctx->n_decode; i++) {
+        tokens[i] = ds4_session_argmax(ctx->decode_lane[i]);
+    }
+    char err[160] = {0};
+    if (ctx->n_decode >= 2) {
+        ds4_batch_lane_status st[TEST_INTERLEAVE_DECODE_LANES];
+        ds4_session_eval_batch_status(ctx->decode_lane, tokens, ctx->n_decode,
+                                      st, err, sizeof(err));
+    } else {
+        ds4_session_eval(ctx->decode_lane[0], tokens[0], err, sizeof(err));
+    }
+}
+
+/* Interleave referee: a chunked prefill's logits and full serialized session
+ * state must come out bitwise-identical whether or not OTHER sessions run
+ * real decode-batch steps between its chunks. DS4_METAL_PREFILL_CHUNK is
+ * forced small so a modest fixture prompt crosses several chunk boundaries
+ * without the multi-minute wall time a real cold long-context prefill would
+ * take -- the boundary mechanics being tested (chunk loop yield, comp-KV
+ * pre-grow, batch_* scratch pool lifetime) are the same at any chunk size. */
+static void test_metal_prefill_interleave_referee(void) {
+    ds4_engine *engine = test_get_engine(false);
+    if (!engine) return;
+    if (ds4_engine_has_mtp(engine) || test_env_bool("DS4_TEST_SSD_STREAMING")) {
+        fprintf(stderr,
+                "ds4-test: metal-prefill-interleave skipped (requires non-streaming Metal with MTP disabled)\n");
+        return;
+    }
+
+    char *saved_chunk = test_save_env("DS4_METAL_PREFILL_CHUNK");
+    TEST_ASSERT(setenv("DS4_METAL_PREFILL_CHUNK", "64", 1) == 0);
+
+    const int vocab = ds4_engine_vocab_size(engine);
+    TEST_ASSERT(vocab > 0);
+    bool ready = vocab > 0;
+
+    ds4_session *decode_lane[TEST_INTERLEAVE_DECODE_LANES] = {0};
+    ds4_session *big = NULL;
+    ds4_tokens big_prompt = {0};
+    float *baseline_logits = NULL, *interleaved_logits = NULL;
+    ds4_session_snapshot baseline_snap = {0}, interleaved_snap = {0};
+    char err[160] = {0};
+
+    static const char *subjects[TEST_INTERLEAVE_DECODE_LANES] = {
+        "quartz", "raven", "sable",
+    };
+    for (uint32_t i = 0; ready && i < TEST_INTERLEAVE_DECODE_LANES; i++) {
+        TEST_ASSERT(ds4_session_create(&decode_lane[i], engine, 256) == 0);
+        if (!decode_lane[i]) { ready = false; break; }
+        char prompt_text[256];
+        snprintf(prompt_text, sizeof(prompt_text),
+                 "Return the word %s and then one short sentence about it.",
+                 subjects[i]);
+        ds4_tokens prompt = {0};
+        ds4_encode_chat_prompt(engine, "", prompt_text, DS4_THINK_NONE, &prompt);
+        TEST_ASSERT(prompt.len > 0 && prompt.len < 200);
+        if (prompt.len <= 0 || prompt.len >= 200 ||
+            ds4_session_sync(decode_lane[i], &prompt, err, sizeof(err)) != 0) {
+            fprintf(stderr,
+                    "ds4-test: prefill-interleave decode lane %u fixture failed: %s\n",
+                    i, err);
+            TEST_ASSERT(false);
+            ready = false;
+        }
+        ds4_tokens_free(&prompt);
+    }
+    if (!ready) goto cleanup;
+
+    TEST_ASSERT(ds4_session_create(&big, engine, 2048) == 0);
+    if (!big) { ready = false; goto cleanup; }
+    {
+        char big_text[4096];
+        int used = 0;
+        for (int r = 0; r < 60 && used < (int)sizeof(big_text) - 96; r++) {
+            used += snprintf(big_text + used, (size_t)(sizeof(big_text) - (size_t)used),
+                             "Paragraph %d of the prefill interleave referee fixture text. ",
+                             r);
+        }
+        ds4_encode_chat_prompt(engine, "", big_text, DS4_THINK_NONE, &big_prompt);
+        /* Must clear several 64-token chunks so the chunk loop's yield fires
+         * more than once; must stay under the session's ctx_size. */
+        TEST_ASSERT(big_prompt.len > 300 && big_prompt.len < 1800);
+        if (big_prompt.len <= 300 || big_prompt.len >= 1800) {
+            ready = false;
+            goto cleanup;
+        }
+    }
+
+    baseline_logits = malloc((size_t)vocab * sizeof(float));
+    interleaved_logits = malloc((size_t)vocab * sizeof(float));
+    TEST_ASSERT(baseline_logits && interleaved_logits);
+    if (!baseline_logits || !interleaved_logits) { ready = false; goto cleanup; }
+
+    /* Baseline: uninterrupted -- no yield armed, so this is exactly today's
+     * chunked-prefill behavior. */
+    err[0] = '\0';
+    if (ds4_session_sync(big, &big_prompt, err, sizeof(err)) != 0) {
+        fprintf(stderr, "ds4-test: prefill-interleave baseline sync failed: %s\n", err);
+        TEST_ASSERT(false);
+        ready = false;
+        goto cleanup;
+    }
+    TEST_ASSERT(ds4_session_copy_logits(big, baseline_logits, vocab) == vocab);
+    TEST_ASSERT(ds4_session_save_snapshot(big, &baseline_snap, err, sizeof(err)) == 0);
+    ds4_session_free(big);
+    big = NULL;
+
+    /* Interleaved: a fresh session, the identical prompt, but with the yield
+     * hook armed so real decode-batch steps for the other lanes run between
+     * every chunk. */
+    TEST_ASSERT(ds4_session_create(&big, engine, 2048) == 0);
+    if (!big) { ready = false; goto cleanup; }
+    {
+        test_interleave_yield_ctx yctx = {0};
+        yctx.n_decode = TEST_INTERLEAVE_DECODE_LANES;
+        for (uint32_t i = 0; i < TEST_INTERLEAVE_DECODE_LANES; i++) {
+            yctx.decode_lane[i] = decode_lane[i];
+        }
+        ds4_session_set_yield(big, test_interleave_yield, &yctx);
+        err[0] = '\0';
+        const int rc = ds4_session_sync(big, &big_prompt, err, sizeof(err));
+        ds4_session_set_yield(big, NULL, NULL);
+        if (rc != 0) {
+            fprintf(stderr, "ds4-test: prefill-interleave interleaved sync failed: %s\n", err);
+            TEST_ASSERT(false);
+            ready = false;
+            goto cleanup;
+        }
+        /* Sanity: confirm chunking + interleaving actually exercised more
+         * than one chunk boundary, not a degenerate single-chunk run. */
+        TEST_ASSERT(yctx.fired >= 2);
+        TEST_ASSERT(ds4_session_copy_logits(big, interleaved_logits, vocab) == vocab);
+        TEST_ASSERT(ds4_session_save_snapshot(big, &interleaved_snap, err, sizeof(err)) == 0);
+
+        TEST_ASSERT(memcmp(baseline_logits, interleaved_logits,
+                           (size_t)vocab * sizeof(float)) == 0);
+        TEST_ASSERT(baseline_snap.len == interleaved_snap.len);
+        TEST_ASSERT(baseline_snap.len > 0 && interleaved_snap.len > 0 &&
+                   memcmp(baseline_snap.ptr, interleaved_snap.ptr,
+                          (size_t)baseline_snap.len) == 0);
+        if (ready) {
+            fprintf(stderr,
+                    "ds4-test: prefill-interleave referee: %u chunk yields, "
+                    "logits + %llu-byte session state bitwise-identical to "
+                    "the uninterrupted baseline\n",
+                    yctx.fired, (unsigned long long)baseline_snap.len);
+        }
+    }
+
+cleanup:
+    ds4_session_snapshot_free(&baseline_snap);
+    ds4_session_snapshot_free(&interleaved_snap);
+    free(baseline_logits);
+    free(interleaved_logits);
+    ds4_tokens_free(&big_prompt);
+    if (big) ds4_session_free(big);
+    for (uint32_t i = 0; i < TEST_INTERLEAVE_DECODE_LANES; i++) {
+        if (decode_lane[i]) ds4_session_free(decode_lane[i]);
+    }
+    test_restore_env("DS4_METAL_PREFILL_CHUNK", saved_chunk);
+}
 #endif
 #endif
 
@@ -4309,6 +4490,7 @@ static const ds4_test_entry test_entries[] = {
     {"--metal-shared-gate-up-batch-timing", "metal-shared-gate-up-batch-timing", "interleaved fused/decomposed shared gate/up full-batch timing (opt-in)", test_metal_shared_gate_up_batch_timing, true},
     {"--metal-session-batch-4k", "metal-session-batch-4k", "4K indexer-path singleton/batch full-logit referee (opt-in)", test_metal_session_batch_4k_referee, true},
     {"--metal-session-batch-fault", "metal-session-batch-fault", "lane-local failure recovery referee: injected fault errors one lane, survivors bitwise-identical (opt-in)", test_metal_session_batch_fault_referee, true},
+    {"--metal-prefill-interleave", "metal-prefill-interleave", "chunked-prefill interleave referee: logits + serialized session state bitwise-identical to uninterrupted prefill with real decode steps run on other sessions between chunks (opt-in)", test_metal_prefill_interleave_referee, true},
 #endif
 #endif
     {"--server", "server", "server parser/rendering/cache unit tests", test_server_unit_group, false},

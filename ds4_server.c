@@ -11557,6 +11557,242 @@ static int generation_worker_capacity(bool batching, int nslots) {
     return nslots < 8 ? nslots : 8;
 }
 
+/* One decode step for every currently-READY lane: sample, batch/solo eval,
+ * consume, finalize.  Extracted so the exact same code path can be driven
+ * either once per worker_main iteration (the normal case) or repeatedly from
+ * worker_prefill_yield() while another lane's chunked prefill is between
+ * chunks — there is no separate "interleaved decode" implementation to keep
+ * in sync with this one.
+ *
+ * Deliberately does NOT compact the lanes[] array (the SIGNAL->retire sweep
+ * worker_main does after this returns): a lane retired here may sit at any
+ * index, including one a caller further up the call stack is still holding a
+ * generation_lane* into (worker_main's own PREPARE loop, or a nested
+ * yield-round). Index-swapping compaction while that pointer is live would
+ * silently relocate or zero the struct out from under it. Compaction is safe
+ * only once every nested call for this outer iteration has returned, which
+ * is exactly where worker_main already runs it.
+ *
+ * Returns true iff at least one lane was READY when this round started (a
+ * caller looping this function, e.g. worker_prefill_yield's budget loop,
+ * should stop once it sees false rather than spin on an empty batch). */
+static bool worker_decode_round(server *s, generation_lane *lanes, int nlanes) {
+    int eval_lane[8];
+    ds4_session *eval_session[8];
+    int eval_token[8];
+    int neval = 0;
+    int solo_lane[8];
+    int nsolo = 0;
+    int total_ready = 0;
+    for (int i = 0; i < nlanes; i++) {
+        generation_lane *lane = &lanes[i];
+        if (lane->phase != GENERATION_LANE_READY) continue;
+        total_ready++;
+        server_bind_slot(s, lane->slot);
+        generation_decode_state *d = &lane->decode;
+        if (g_stop_requested || d->completion >= d->max_tokens ||
+            ds4_session_pos(lane->slot->session) >=
+                ds4_session_ctx(lane->slot->session)) {
+            lane->phase = GENERATION_LANE_FINALIZE;
+            continue;
+        }
+        const generation_decode_result sampled =
+            generation_lane_sample_pending(s, lane->request_job, d);
+        if (sampled != GENERATION_DECODE_ACTIVE) {
+            lane->phase = GENERATION_LANE_FINALIZE;
+            continue;
+        }
+        if (lane->batch_excluded) {
+            if (++lane->batch_excluded_steps <
+                    GENERATION_BATCH_REPROBE_STEPS) {
+                solo_lane[nsolo++] = i;
+                continue;
+            }
+            /* Re-probe window elapsed: let the lane try one gather. */
+            lane->batch_excluded = false;
+            lane->batch_excluded_steps = 0;
+            BATCH_COUNTER_SUB(s->batch_excluded_now);
+        }
+        eval_lane[neval] = i;
+        eval_session[neval] = lane->slot->session;
+        eval_token[neval] = d->pending_token;
+        neval++;
+    }
+
+    if (neval >= 2) {
+        char batch_err[160] = {0};
+        ds4_batch_lane_status lane_status[8];
+        const int failed = ds4_session_eval_batch_status(
+                eval_session, eval_token, (uint32_t)neval, lane_status,
+                batch_err, sizeof(batch_err));
+        if (failed) {
+            /* The pre-flight failure classes recover silently below;
+             * without a log line a lane thrashing between reject and
+             * fallback would only show up as throughput loss.  Messages
+             * carry lane indices, never request content. */
+            static double last_batch_fail_log;
+            const double log_now = now_sec();
+            if (log_now - last_batch_fail_log >= 1.0) {
+                last_batch_fail_log = log_now;
+                server_log(DS4_LOG_WARNING,
+                           "ds4-server: batched decode step failed (%s); recovering lane-locally",
+                           batch_err[0] ? batch_err : "no detail");
+            }
+            for (int k = 0; k < neval; k++) {
+                if (lane_status[k] == DS4_BATCH_LANE_FAILED) {
+                    BATCH_COUNTER_ADD(s->batch_inflight_failures);
+                    break;
+                }
+            }
+        } else {
+            BATCH_COUNTER_ADD(s->batch_steps);
+        }
+        for (int k = 0; k < neval; k++) {
+            generation_lane *lane = &lanes[eval_lane[k]];
+            generation_decode_state *d = &lane->decode;
+            if (!failed) {
+                d->toks[0] = d->pending_token;
+                d->ntok = 1;
+                continue;
+            }
+            /* Lane-local recovery.  Only an invalidated lane
+             * (DS4_BATCH_LANE_FAILED, in-flight backend failure) must
+             * error.  Every other failure is pre-flight and mutates
+             * nothing, so evaluate the untouched lanes through the
+             * singleton path — bitwise identical to the batched step by
+             * the parity contract — this iteration.  A REJECTED culprit
+             * takes the same singleton fallback (if its cause was real,
+             * e.g. comp-KV grow OOM, the singleton fails too and only
+             * that lane errors) and is excluded from future batches so a
+             * persistent cause cannot re-poison every later gather. */
+            if (lane_status[k] == DS4_BATCH_LANE_FAILED) {
+                d->finish = "error";
+                d->ntok = 0;
+                snprintf(d->err, sizeof(d->err), "%s",
+                         batch_err[0] ? batch_err : "batched decode failed");
+                lane->phase = GENERATION_LANE_FINALIZE;
+                continue;
+            }
+            if (lane_status[k] == DS4_BATCH_LANE_REJECTED) {
+                lane->batch_excluded = true;
+                lane->batch_excluded_steps = 0;
+                BATCH_COUNTER_ADD(s->batch_lane_rejects);
+                BATCH_COUNTER_ADD(s->batch_excluded_now);
+            }
+            BATCH_COUNTER_ADD(s->batch_solo_fallbacks);
+            server_bind_slot(s, lane->slot);
+            if (generation_lane_eval_pending_single(
+                    s, lane->request_job, d) != GENERATION_DECODE_ACTIVE) {
+                lane->phase = GENERATION_LANE_FINALIZE;
+            }
+        }
+    } else if (neval == 1) {
+        generation_lane *lane = &lanes[eval_lane[0]];
+        server_bind_slot(s, lane->slot);
+        if (generation_lane_eval_pending_single(
+                s, lane->request_job, &lane->decode) !=
+            GENERATION_DECODE_ACTIVE) {
+            lane->phase = GENERATION_LANE_FINALIZE;
+        }
+    }
+
+    /* Batch-excluded lanes decode singleton alongside the batch. */
+    for (int k = 0; k < nsolo; k++) {
+        generation_lane *lane = &lanes[solo_lane[k]];
+        server_bind_slot(s, lane->slot);
+        if (generation_lane_eval_pending_single(
+                s, lane->request_job, &lane->decode) !=
+            GENERATION_DECODE_ACTIVE) {
+            lane->phase = GENERATION_LANE_FINALIZE;
+        }
+    }
+
+    for (int k = 0; k < neval + nsolo; k++) {
+        const int li = k < neval ? eval_lane[k] : solo_lane[k - neval];
+        generation_lane *lane = &lanes[li];
+        if (lane->phase != GENERATION_LANE_READY) continue;
+        server_bind_slot(s, lane->slot);
+        if (!generation_lane_consume_evaluated(s, lane))
+            lane->phase = GENERATION_LANE_FINALIZE;
+    }
+
+    for (int i = 0; i < nlanes; i++) {
+        generation_lane *lane = &lanes[i];
+        if (lane->phase != GENERATION_LANE_FINALIZE) continue;
+        server_bind_slot(s, lane->slot);
+        if (generation_lane_finalize_response(s, lane)) {
+            lane->cleanup_done = true;
+            /* Retire now rather than leaving phase at SIGNAL for
+             * worker_main's own sweep: generation_lane_signal() only
+             * touches this one lane (self-binds, releases its slot, wakes
+             * its job) and never lanes[]/nlanes, so it is exactly as safe
+             * to call from inside a yield-nested round as from the normal
+             * path -- and it must not wait, since the caller here can be a
+             * decode round nested many minutes deep inside another lane's
+             * chunked prefill. Deferring the retire would hold this lane's
+             * response job (and reserved slot) until that whole prefill
+             * call returns, even though the response bytes are already
+             * written. */
+            generation_lane_signal(s, lane);
+        } else {
+            lane->phase = GENERATION_LANE_READY;
+        }
+    }
+
+    return total_ready > 0;
+}
+
+/* Context for worker_prefill_yield(), armed around a lane's
+ * generation_lane_prepare() call so a chunked prefill's between-chunk
+ * boundary (ds4_session_set_yield, see ds4.h) can drive decode rounds for
+ * every OTHER already-READY lane instead of leaving them stalled for the
+ * whole prefill. lanes/nlanes are captured for this one outer worker_main
+ * iteration: admission (which can grow nlanes) always runs before the
+ * PREPARE loop that arms this, and nothing re-admits mid-iteration, so
+ * nlanes is stable for the yield's whole lifetime -- see the lanes[]
+ * index-stability note on worker_decode_round. */
+typedef struct {
+    server *s;
+    generation_lane *lanes;
+    int nlanes;
+    session_slot *prefill_slot;
+    double alpha;
+} prefill_yield_ctx;
+
+/* DS4_PREFILL_INTERLEAVE_ALPHA: decode budget per prefill chunk, as a
+ * fraction of that chunk's own wall-clock cost. 1.0 (default) bounds a big
+ * prefill's worst-case stretch at 2x (it keeps >=50% of the worker); 0
+ * disables interleaving as a rollback lever without a rebuild. Read once and
+ * cached, like the codebase's other env-tunable policy knobs
+ * (DS4_METAL_PREFILL_CHUNK and friends). */
+static double prefill_interleave_alpha(void) {
+    static double alpha = -1.0;
+    if (alpha < 0.0) {
+        const char *v = getenv("DS4_PREFILL_INTERLEAVE_ALPHA");
+        alpha = v ? atof(v) : 1.0;
+        if (alpha < 0.0) alpha = 0.0;
+    }
+    return alpha;
+}
+
+static void worker_prefill_yield(void *ud, double last_chunk_s) {
+    prefill_yield_ctx *ctx = ud;
+    server *s = ctx->s;
+    if (ctx->nlanes > 1 && ctx->alpha > 0.0 && last_chunk_s > 0.0) {
+        const double budget = last_chunk_s * ctx->alpha;
+        const double t0 = now_sec();
+        while (now_sec() - t0 < budget) {
+            if (!worker_decode_round(s, ctx->lanes, ctx->nlanes)) break;
+        }
+    }
+    /* Every worker_decode_round() iteration above rebinds s->cur per lane it
+     * touches; generation_lane_prepare()'s caller (and ds4_session_sync
+     * underneath it, via s->cur->session captured by pointer before this
+     * callback could ever fire) expects s->cur to still be the prefilling
+     * lane's slot the moment this returns. */
+    server_bind_slot(s, ctx->prefill_slot);
+}
+
 static void *worker_main(void *arg) {
     server *s = arg;
     const bool batching = ds4_engine_decode_batch_supported(s->engine);
@@ -11588,165 +11824,34 @@ static void *worker_main(void *arg) {
             generation_lane *lane = &lanes[i];
             if (lane->phase != GENERATION_LANE_PREPARE) continue;
             server_bind_slot(s, lane->slot);
+            prefill_yield_ctx yctx = {
+                .s = s,
+                .lanes = lanes,
+                .nlanes = nlanes,
+                .prefill_slot = lane->slot,
+                .alpha = prefill_interleave_alpha(),
+            };
+            ds4_session_set_yield(lane->slot->session, worker_prefill_yield, &yctx);
             lane->phase = generation_lane_prepare(s, lane) ?
                 GENERATION_LANE_READY : GENERATION_LANE_SIGNAL;
+            ds4_session_set_yield(lane->slot->session, NULL, NULL);
         }
 
-        int eval_lane[8];
-        ds4_session *eval_session[8];
-        int eval_token[8];
-        int neval = 0;
-        int solo_lane[8];
-        int nsolo = 0;
-        for (int i = 0; i < nlanes; i++) {
-            generation_lane *lane = &lanes[i];
-            if (lane->phase != GENERATION_LANE_READY) continue;
-            server_bind_slot(s, lane->slot);
-            generation_decode_state *d = &lane->decode;
-            if (g_stop_requested || d->completion >= d->max_tokens ||
-                ds4_session_pos(lane->slot->session) >=
-                    ds4_session_ctx(lane->slot->session)) {
-                lane->phase = GENERATION_LANE_FINALIZE;
-                continue;
-            }
-            const generation_decode_result sampled =
-                generation_lane_sample_pending(s, lane->request_job, d);
-            if (sampled != GENERATION_DECODE_ACTIVE) {
-                lane->phase = GENERATION_LANE_FINALIZE;
-                continue;
-            }
-            if (lane->batch_excluded) {
-                if (++lane->batch_excluded_steps <
-                        GENERATION_BATCH_REPROBE_STEPS) {
-                    solo_lane[nsolo++] = i;
-                    continue;
-                }
-                /* Re-probe window elapsed: let the lane try one gather. */
-                lane->batch_excluded = false;
-                lane->batch_excluded_steps = 0;
-                BATCH_COUNTER_SUB(s->batch_excluded_now);
-            }
-            eval_lane[neval] = i;
-            eval_session[neval] = lane->slot->session;
-            eval_token[neval] = d->pending_token;
-            neval++;
-        }
+        worker_decode_round(s, lanes, nlanes);
 
-        if (neval >= 2) {
-            char batch_err[160] = {0};
-            ds4_batch_lane_status lane_status[8];
-            const int failed = ds4_session_eval_batch_status(
-                    eval_session, eval_token, (uint32_t)neval, lane_status,
-                    batch_err, sizeof(batch_err));
-            if (failed) {
-                /* The pre-flight failure classes recover silently below;
-                 * without a log line a lane thrashing between reject and
-                 * fallback would only show up as throughput loss.  Messages
-                 * carry lane indices, never request content. */
-                static double last_batch_fail_log;
-                const double log_now = now_sec();
-                if (log_now - last_batch_fail_log >= 1.0) {
-                    last_batch_fail_log = log_now;
-                    server_log(DS4_LOG_WARNING,
-                               "ds4-server: batched decode step failed (%s); recovering lane-locally",
-                               batch_err[0] ? batch_err : "no detail");
-                }
-                for (int k = 0; k < neval; k++) {
-                    if (lane_status[k] == DS4_BATCH_LANE_FAILED) {
-                        BATCH_COUNTER_ADD(s->batch_inflight_failures);
-                        break;
-                    }
-                }
-            } else {
-                BATCH_COUNTER_ADD(s->batch_steps);
-            }
-            for (int k = 0; k < neval; k++) {
-                generation_lane *lane = &lanes[eval_lane[k]];
-                generation_decode_state *d = &lane->decode;
-                if (!failed) {
-                    d->toks[0] = d->pending_token;
-                    d->ntok = 1;
-                    continue;
-                }
-                /* Lane-local recovery.  Only an invalidated lane
-                 * (DS4_BATCH_LANE_FAILED, in-flight backend failure) must
-                 * error.  Every other failure is pre-flight and mutates
-                 * nothing, so evaluate the untouched lanes through the
-                 * singleton path — bitwise identical to the batched step by
-                 * the parity contract — this iteration.  A REJECTED culprit
-                 * takes the same singleton fallback (if its cause was real,
-                 * e.g. comp-KV grow OOM, the singleton fails too and only
-                 * that lane errors) and is excluded from future batches so a
-                 * persistent cause cannot re-poison every later gather. */
-                if (lane_status[k] == DS4_BATCH_LANE_FAILED) {
-                    d->finish = "error";
-                    d->ntok = 0;
-                    snprintf(d->err, sizeof(d->err), "%s",
-                             batch_err[0] ? batch_err : "batched decode failed");
-                    lane->phase = GENERATION_LANE_FINALIZE;
-                    continue;
-                }
-                if (lane_status[k] == DS4_BATCH_LANE_REJECTED) {
-                    lane->batch_excluded = true;
-                    lane->batch_excluded_steps = 0;
-                    BATCH_COUNTER_ADD(s->batch_lane_rejects);
-                    BATCH_COUNTER_ADD(s->batch_excluded_now);
-                }
-                BATCH_COUNTER_ADD(s->batch_solo_fallbacks);
-                server_bind_slot(s, lane->slot);
-                if (generation_lane_eval_pending_single(
-                        s, lane->request_job, d) != GENERATION_DECODE_ACTIVE) {
-                    lane->phase = GENERATION_LANE_FINALIZE;
-                }
-            }
-        } else if (neval == 1) {
-            generation_lane *lane = &lanes[eval_lane[0]];
-            server_bind_slot(s, lane->slot);
-            if (generation_lane_eval_pending_single(
-                    s, lane->request_job, &lane->decode) !=
-                GENERATION_DECODE_ACTIVE) {
-                lane->phase = GENERATION_LANE_FINALIZE;
-            }
-        }
-
-        /* Batch-excluded lanes decode singleton alongside the batch. */
-        for (int k = 0; k < nsolo; k++) {
-            generation_lane *lane = &lanes[solo_lane[k]];
-            server_bind_slot(s, lane->slot);
-            if (generation_lane_eval_pending_single(
-                    s, lane->request_job, &lane->decode) !=
-                GENERATION_DECODE_ACTIVE) {
-                lane->phase = GENERATION_LANE_FINALIZE;
-            }
-        }
-
-        for (int k = 0; k < neval + nsolo; k++) {
-            const int li = k < neval ? eval_lane[k] : solo_lane[k - neval];
-            generation_lane *lane = &lanes[li];
-            if (lane->phase != GENERATION_LANE_READY) continue;
-            server_bind_slot(s, lane->slot);
-            if (!generation_lane_consume_evaluated(s, lane))
-                lane->phase = GENERATION_LANE_FINALIZE;
-        }
-
-        for (int i = 0; i < nlanes; i++) {
-            generation_lane *lane = &lanes[i];
-            if (lane->phase != GENERATION_LANE_FINALIZE) continue;
-            server_bind_slot(s, lane->slot);
-            if (generation_lane_finalize_response(s, lane)) {
-                lane->cleanup_done = true;
-                lane->phase = GENERATION_LANE_SIGNAL;
-            } else {
-                lane->phase = GENERATION_LANE_READY;
-            }
-        }
-
+        /* Two ways a lane can be ready to leave the array: SIGNAL (prepare
+         * failed, just above -- not yet retired) or DONE (worker_decode_round
+         * already retired it, possibly from a yield nested deep inside
+         * another lane's prefill; see the eager-signal comment there). Only
+         * SIGNAL still needs generation_lane_signal() called; both compact
+         * the same way. */
         for (int i = 0; i < nlanes; ) {
-            if (lanes[i].phase != GENERATION_LANE_SIGNAL) {
+            if (lanes[i].phase == GENERATION_LANE_SIGNAL) {
+                generation_lane_signal(s, &lanes[i]);
+            } else if (lanes[i].phase != GENERATION_LANE_DONE) {
                 i++;
                 continue;
             }
-            generation_lane_signal(s, &lanes[i]);
             nlanes--;
             if (i != nlanes) lanes[i] = lanes[nlanes];
             memset(&lanes[nlanes], 0, sizeof(lanes[nlanes]));

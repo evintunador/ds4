@@ -21989,6 +21989,8 @@ static bool metal_graph_prefill_chunked_range(
         ds4_imatrix_collector *imatrix,
         ds4_session_cancel_fn  cancel,
         void                  *cancel_ud,
+        ds4_session_yield_fn   yield,
+        void                  *yield_ud,
         bool                  *cancelled) {
     if (n_tokens == 0 || g->prefill_cap == 0) return false;
     if (start > (uint32_t)prompt->len) return false;
@@ -22048,6 +22050,7 @@ static bool metal_graph_prefill_chunked_range(
         const uint32_t chunk = remaining < local_cap ? remaining : local_cap;
         const uint32_t chunk_end = pos0 + chunk;
         float *chunk_logits = (progress || chunk_end == end) ? logits : NULL;
+        const double chunk_t0 = yield ? now_sec() : 0.0;
         bool ok = metal_graph_prefill_layer_major(g,
                                                   model,
                                                   weights,
@@ -22071,6 +22074,11 @@ static bool metal_graph_prefill_chunked_range(
         if (display_progress) {
             display_progress(display_progress_ud, "prefill_display", (int)chunk_end, prompt->len);
         }
+        /* The chunk's command batch is already committed and waited on (inside
+         * metal_graph_prefill_layer_major), so no GPU work is in flight here:
+         * a caller-supplied yield may freely issue its own Metal work (e.g. a
+         * decode-batch step for other sessions) before this loop continues. */
+        if (yield) yield(yield_ud, now_sec() - chunk_t0);
         if (cancel && cancel(cancel_ud)) {
             if (cancelled) *cancelled = true;
             return true;
@@ -22106,6 +22114,8 @@ static bool metal_graph_prefill_chunked(
         void                  *display_progress_ud,
         ds4_session_cancel_fn  cancel,
         void                  *cancel_ud,
+        ds4_session_yield_fn   yield,
+        void                  *yield_ud,
         bool                  *cancelled) {
     if (n_tokens <= 0) return false;
     return metal_graph_prefill_chunked_range(g,
@@ -22123,6 +22133,8 @@ static bool metal_graph_prefill_chunked(
                                              NULL,
                                              cancel,
                                              cancel_ud,
+                                             yield,
+                                             yield_ud,
                                              cancelled);
 }
 
@@ -24020,7 +24032,7 @@ static int generate_metal_graph_raw_swa(
                                          prompt->len, logits, false,
                                          progress, progress_ud,
                                          progress, progress_ud,
-                                         NULL, NULL, NULL);
+                                         NULL, NULL, NULL, NULL, NULL);
     } else {
         ok = metal_graph_prefill_raw_swa(&g, model, weights, prompt,
                                          prompt->len, logits, true,
@@ -24310,6 +24322,8 @@ struct ds4_session {
     void *display_progress_ud;
     ds4_session_cancel_fn cancel;
     void *cancel_ud;
+    ds4_session_yield_fn yield;
+    void *yield_ud;
     uint32_t prefill_cap;
     int ctx_size;
     bool checkpoint_valid;
@@ -26156,6 +26170,7 @@ int ds4_engine_collect_imatrix(ds4_engine *e,
                                                            NULL, NULL,
                                                            NULL, NULL,
                                                            &collector,
+                                                           NULL, NULL,
                                                            NULL, NULL, NULL);
                 } else {
                     ok = metal_graph_prefill_layer_major(&g, model, weights,
@@ -27279,6 +27294,12 @@ void ds4_session_set_cancel(ds4_session *s, ds4_session_cancel_fn fn, void *ud) 
     s->cancel_ud = ud;
 }
 
+void ds4_session_set_yield(ds4_session *s, ds4_session_yield_fn fn, void *ud) {
+    if (!s) return;
+    s->yield = fn;
+    s->yield_ud = ud;
+}
+
 static bool ds4_session_cancelled(ds4_session *s) {
     return s && s->cancel && s->cancel(s->cancel_ud);
 }
@@ -27921,6 +27942,8 @@ int ds4_session_sync(ds4_session *s, const ds4_tokens *prompt, char *err, size_t
                                                         NULL,
                                                         ds4_session_cancelled_cb,
                                                         s,
+                                                        s->yield,
+                                                        s->yield_ud,
                                                         &cancelled);
             if (cancelled) {
                 snprintf(err, errlen, "interrupted");
@@ -27982,6 +28005,8 @@ int ds4_session_sync(ds4_session *s, const ds4_tokens *prompt, char *err, size_t
                                          s->display_progress_ud,
                                          ds4_session_cancelled_cb,
                                          s,
+                                         s->yield,
+                                         s->yield_ud,
                                          &cancelled);
         if (cancelled) {
             snprintf(err, errlen, "interrupted");

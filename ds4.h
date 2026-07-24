@@ -61,6 +61,12 @@ typedef struct ds4_session ds4_session;
 
 typedef void (*ds4_session_progress_fn)(void *ud, const char *event, int current, int total);
 typedef bool (*ds4_session_cancel_fn)(void *ud);
+/* Fires once per completed chunk of a chunked prefill (never mid-chunk: the
+ * chunk's command batch is already committed and waited on), with that
+ * chunk's wall-clock cost so a caller can budget interleaved work
+ * proportionally. Server-only hook; ds4.c never calls into server code
+ * itself, it just offers the seam. */
+typedef void (*ds4_session_yield_fn)(void *ud, double last_chunk_seconds);
 
 #define DS4_SESSION_SYNC_INTERRUPTED 2
 
@@ -230,6 +236,11 @@ void ds4_session_set_display_progress(ds4_session *s, ds4_session_progress_fn fn
  * safe boundaries where the live checkpoint is either unchanged or represents a
  * valid token prefix, and returns DS4_SESSION_SYNC_INTERRUPTED when it stops. */
 void ds4_session_set_cancel(ds4_session *s, ds4_session_cancel_fn fn, void *ud);
+/* Cooperative interleave hook: called between chunks of a chunked prefill
+ * only (single-shot small prefills have no internal chunk boundary and never
+ * fire it). No GPU command batch is open when it fires, so the callee may
+ * freely issue its own Metal work before returning. */
+void ds4_session_set_yield(ds4_session *s, ds4_session_yield_fn fn, void *ud);
 void ds4_session_report_progress(ds4_session *s, const char *event, int current, int total);
 /* Distributed coordinator sessions return 1 when the full layer route is
  * available, 0 when it is still incomplete, and -1 for a local API error. */
