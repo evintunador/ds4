@@ -136,8 +136,12 @@ native tooling can be added later.
 `./download_model.sh mtp` fetches the optional speculative decoding support
 GGUF for Flash. It can be used with q2-imatrix, q2-q4-imatrix, and q4-imatrix,
 but must be enabled explicitly with `--mtp`. The current MTP/speculative
-decoding path is still experimental: it is correctness-gated and currently
-provides at most a slight speedup, not a meaningful generation-speed win.
+decoding path is still experimental and correctness-gated. Its value depends
+on how predictable the output is: on M5 Max Q2 with `--mtp-draft 2`, code
+generation measured about +11% tokens/s while free-form prose measured about
+-4%. Keep the draft depth at 2 — deeper drafts fall off a cliff (see below).
+Note that `--mtp` and batched decode are mutually exclusive, so enabling it on
+`ds4-server` turns off continuous batching.
 
 Then build:
 
@@ -713,9 +717,16 @@ and returns to `ds4>`.
 
 The CLI defaults to thinking mode. Use `/nothink` or `--nothink` for direct
 answers. `--mtp MTP.gguf --mtp-draft 2` enables the optional MTP speculative
-path; it is useful only for greedy decoding, currently uses a confidence gate
-(`--mtp-margin`) to avoid slow partial accepts, and should be treated as an
-experimental slight-speedup path.
+path; it is useful only for greedy decoding and uses a confidence gate
+(`--mtp-margin`) to avoid slow partial accepts.
+
+`--mtp-draft 2` is the only depth worth using. At depth 2 the verifier can
+commit a partial accept by copying a few small per-layer frontiers; any deeper
+draft forces a full frontier snapshot on every cycle, and measured throughput
+drops steeply (M5 Max Q2, prose: 37.0 t/s at depth 2, 22.5 at 3, 16.8 at 8,
+against a 38.6 t/s non-MTP baseline). `--mtp-margin` only takes effect at
+depth 2; the default of 3 is a good prose setting and 1 measured slightly
+better on code, while 0 (gate disabled) and 6 were both worse on either.
 
 ## Server
 

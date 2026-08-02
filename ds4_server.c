@@ -12629,6 +12629,19 @@ int main(int argc, char **argv) {
         server_log(DS4_LOG_DEFAULT,
                    "ds4-server: exact DSML tool replay disabled; tool history uses canonical JSON rendering");
     }
+    /* Batched decode and MTP are mutually exclusive by construction: the
+     * speculative path owns the graph frontier for a whole draft/verify cycle,
+     * so ds4_engine_decode_batch_supported() refuses MTP engines outright.
+     * Extra slots stay useful for prefix reuse across conversations, but they
+     * decode one at a time -- say so once at startup instead of letting the
+     * missing concurrency show up only as unexplained throughput. */
+    if (s.nslots > 1 && !ds4_engine_decode_batch_supported(engine)) {
+        server_log(DS4_LOG_DEFAULT,
+                   "ds4-server: batched decode unavailable%s; %d slots serve KV reuse "
+                   "but decode serially",
+                   ds4_engine_has_mtp(engine) ? " (--mtp enables speculative decode instead)" : "",
+                   s.nslots);
+    }
     pthread_mutex_init(&s.mu, NULL);
     pthread_cond_init(&s.cv, NULL);
     pthread_cond_init(&s.clients_cv, NULL);

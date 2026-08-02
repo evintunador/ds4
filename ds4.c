@@ -14103,6 +14103,29 @@ static bool metal_graph_grow_comp_decode(ds4_gpu_graph *g) {
     return metal_graph_grow_comp(g, need);
 }
 
+/* Pre-grow one graph's comp caches for a multi-token span ending at
+ * start+n_tokens: a ratio-r layer holds at most floor((start+n_tokens)/r) rows
+ * once the span is encoded, and the +2 matches the comp_cap headroom (the grow
+ * itself clamps to the cap).  Used by every writer that appends more than the
+ * single row metal_graph_grow_comp_decode() reserves: chunked prefill and both
+ * speculative verifiers, which encode up to mtp_draft_tokens positions in one
+ * pass.  The caches are sized lazily, so a row index that is within the
+ * full-ctx logical cap can still be past the end of the live device buffer:
+ * missing this grow is an out-of-bounds store, not a clean failure.  Only the
+ * staged attention path can catch that (metal_graph_store_attn_comp_stage);
+ * the indexer rows are written directly by the compressor kernels. */
+static bool metal_graph_grow_comp_span(ds4_gpu_graph *g,
+                                       uint32_t start,
+                                       uint32_t n_tokens) {
+    uint32_t need[DS4_MAX_LAYER];
+    const uint32_t upto = start + n_tokens;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        const uint32_t ratio = ds4_layer_compress_ratio(il);
+        need[il] = ratio ? upto / ratio + 2u : 0u;
+    }
+    return metal_graph_grow_comp(g, need);
+}
+
 static bool metal_graph_store_attn_comp_stage(
         ds4_gpu_graph *g,
         uint32_t       il,
@@ -14111,8 +14134,14 @@ static bool metal_graph_store_attn_comp_stage(
     if (!g || il >= DS4_N_LAYER) return false;
     if (rows == 0) return true;
     if (!g->layer_attn_comp_cache[il] || !g->attn_comp_stage) return false;
-    if (rows > g->attn_comp_stage_cap || first_row > g->layer_comp_cap[il] ||
-        rows > g->layer_comp_cap[il] - first_row) {
+    /* Bound against the PHYSICAL allocation, not the full-ctx logical cap:
+     * layer_attn_comp_cache is grown lazily toward layer_comp_cap, so a row
+     * that is merely <= cap can still be past the end of the live device
+     * buffer.  Every writer is required to pre-grow (metal_graph_grow_comp_*)
+     * before its store batch opens; checking alloc here turns a missed grow
+     * into a clean failure instead of an out-of-bounds device write. */
+    if (rows > g->attn_comp_stage_cap || first_row > g->layer_comp_alloc[il] ||
+        rows > g->layer_comp_alloc[il] - first_row) {
         return false;
     }
 
@@ -21345,21 +21374,11 @@ static bool metal_graph_prefill_layer_major(
     if (!metal_graph_warmup_prefill_kernels(g, model, weights, n_tokens)) return false;
 
     /* Pre-grow the compressed caches to what this chunk can reach before any
-     * store batch opens (warmup above ends synchronized).  A ratio-r layer holds
-     * at most floor((start+n_tokens)/r) compressed rows after the chunk; the +2
-     * matches the comp_cap headroom and is itself bounded by the cap in the grow. */
-    {
-        uint32_t need[DS4_MAX_LAYER];
-        const uint32_t upto = start + n_tokens;
-        for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
-            const uint32_t ratio = ds4_layer_compress_ratio(il);
-            need[il] = ratio ? upto / ratio + 2u : 0u;
-        }
-        if (!metal_graph_grow_comp(g, need)) return false;
-        /* Same discipline for the shared bulk indexer-score workspace: it is
-         * grown only here, before any command batch of this chunk opens. */
-        if (!metal_graph_prefill_scratch_reserve(g, start, n_tokens)) return false;
-    }
+     * store batch opens (warmup above ends synchronized). */
+    if (!metal_graph_grow_comp_span(g, start, n_tokens)) return false;
+    /* Same discipline for the shared bulk indexer-score workspace: it is
+     * grown only here, before any command batch of this chunk opens. */
+    if (!metal_graph_prefill_scratch_reserve(g, start, n_tokens)) return false;
 
     const bool split_profile = getenv("DS4_METAL_GRAPH_PREFILL_SPLIT_PROFILE") != NULL;
     /*
@@ -22173,8 +22192,11 @@ static bool metal_graph_verify_suffix_tops(
                                                          n_tokens);
     if (!ok) return false;
 
-    /* The batched layer encode below can hit bulk indexer scoring; reserve
-     * the shared workspace while no command batch is active. */
+    /* The batched layer encode below appends up to n_tokens positions worth of
+     * compressed rows and can hit bulk indexer scoring.  Both the comp caches
+     * and the shared scratch workspace must be grown here, while no command
+     * batch is active: metal_graph_grow_comp() frees the old device buffers. */
+    if (!metal_graph_grow_comp_span(g, start, n_tokens)) return false;
     if (!metal_graph_prefill_scratch_reserve(g, start, n_tokens)) return false;
 
     const bool saved_capture = g->spec_capture_prefix1;
@@ -22264,6 +22286,11 @@ static bool metal_graph_verify_decode2_exact(
         float                 *logits0,
         float                 *logits1) {
     if (!g || !top0 || !logits1 || g->raw_cap == 0) return false;
+
+    /* Two decode positions are encoded in one command stream below, so the
+     * single row metal_graph_grow_comp_decode() reserves per ordinary decode is
+     * not enough.  Grow here, before any command batch opens. */
+    if (!metal_graph_grow_comp_span(g, start, 2u)) return false;
 
     const uint64_t hc_dim = (uint64_t)DS4_N_HC * DS4_N_EMBD;
     ds4_gpu_tensor *cur0 = metal_graph_tensor_row_view(g->batch_cur_hc, 0, hc_dim);
