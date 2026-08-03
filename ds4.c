@@ -20321,6 +20321,40 @@ static bool metal_graph_eval_token_raw_swa(
 /* Layer-major continuous decode.  The readonly q_a, KV, q_b, and attention
  * output-b weight streams are shared across lanes; normalization and every
  * cache-mutating stage still run against the owning session graph. */
+/* Optional per-stage attribution for one batched decode step.
+ *
+ * Batched decode saturates at ~1.3x aggregate throughput by B=8, so the
+ * question that matters is which part of a step fails to amortize across
+ * lanes.  The layer loop splits into stages that take n_lanes (the dense
+ * projections and the shared expert, genuinely batched) and stages that run a
+ * per-lane loop (attention + compressor/indexer, and the routed MoE, which
+ * still goes through the single-token ds4_gpu_routed_moe_one_tensor).  This
+ * accumulates wall time into those buckets across all layers and prints one
+ * summary per step.
+ *
+ * Like the prefill/decode stage profilers it works by ending the command
+ * buffer and waiting at each boundary, so absolute totals are inflated and
+ * scheduling changes -- read the SHARES, not the milliseconds.  Off by
+ * default; DS4_BATCH_STAGE_PROFILE enables it. */
+typedef struct {
+    bool   on;
+    double t0;
+    double pre_attn;         /* embed, q_a/kv + q_b projections, gathers */
+    double lane_attn;        /* per-lane attention + compressor/indexer */
+    double batched_attn_out; /* gather + batched attn_output_b + scatter */
+    double lane_moe;         /* per-lane routed MoE */
+    double batched_shared;   /* shared expert + combine */
+} ds4_batch_stage_profile;
+
+static bool batch_stage_boundary(ds4_batch_stage_profile *p, double *bucket) {
+    if (!p->on) return true;
+    if (ds4_gpu_end_commands() == 0) return false;
+    const double now = now_sec();
+    *bucket += now - p->t0;
+    p->t0 = now;
+    return ds4_gpu_begin_commands() != 0;
+}
+
 static bool metal_graph_eval_batch_to_output_norm(
         ds4_gpu_decode_batch_workspace *work,
         ds4_gpu_graph                 **graphs,
@@ -20348,7 +20382,12 @@ static bool metal_graph_eval_batch_to_output_norm(
      * lane-attributable pre-flight rejection.  From here on, any failure
      * taints the whole batch: the shared command buffers interleave every
      * lane's cache-mutating stages. */
+    ds4_batch_stage_profile prof;
+    memset(&prof, 0, sizeof(prof));
+    prof.on = getenv("DS4_BATCH_STAGE_PROFILE") != NULL;
+
     bool ok = ds4_gpu_begin_commands() != 0;
+    if (prof.on) prof.t0 = now_sec();
     for (uint32_t lane = 0; ok && lane < n_lanes; lane++) {
         ok = ds4_gpu_embed_token_hc_tensor(
                 graphs[lane]->cur_hc,
@@ -20419,6 +20458,7 @@ static bool metal_graph_eval_batch_to_output_norm(
                                      q_out_row_bytes) != 0;
         }
 
+        if (ok) ok = batch_stage_boundary(&prof, &prof.pre_attn);
         for (uint32_t lane = 0; ok && lane < n_lanes; lane++) {
             ds4_gpu_graph *g = graphs[lane];
             const uint32_t pos = positions[lane];
@@ -20429,6 +20469,7 @@ static bool metal_graph_eval_batch_to_output_norm(
                     g->raw_cap, raw_row, n_raw, tokens[lane], true,
                     false, true, false);
         }
+        if (ok) ok = batch_stage_boundary(&prof, &prof.lane_attn);
         for (uint32_t lane = 0; ok && lane < n_lanes; lane++) {
             ok = ds4_gpu_tensor_copy(work->attn_low_in,
                                      (uint64_t)lane * attn_low_row_bytes,
@@ -20448,6 +20489,7 @@ static bool metal_graph_eval_batch_to_output_norm(
                                      (uint64_t)lane * attn_out_row_bytes,
                                      attn_out_row_bytes) != 0;
         }
+        if (ok) ok = batch_stage_boundary(&prof, &prof.batched_attn_out);
         for (uint32_t lane = 0; ok && lane < n_lanes; lane++) {
             ds4_gpu_graph *g = graphs[lane];
             const uint32_t pos = positions[lane];
@@ -20455,6 +20497,7 @@ static bool metal_graph_eval_batch_to_output_norm(
                     g, model, layer, il, pos, NULL, 0, 0, 0,
                     tokens[lane], true, true, false, true);
         }
+        if (ok) ok = batch_stage_boundary(&prof, &prof.lane_moe);
         for (uint32_t lane = 0; ok && lane < n_lanes; lane++) {
             ok = ds4_gpu_tensor_copy(work->ffn_in,
                                      (uint64_t)lane * ffn_row_bytes,
@@ -20517,6 +20560,7 @@ static bool metal_graph_eval_batch_to_output_norm(
                 g->after_ffn_hc = tmp;
             }
         }
+        if (ok) ok = batch_stage_boundary(&prof, &prof.batched_shared);
         if (ok && split_after_layers != 0 && il + 1u == split_after_layers) {
             ok = ds4_gpu_flush_commands() != 0;
         }
@@ -20525,6 +20569,26 @@ static bool metal_graph_eval_batch_to_output_norm(
         ok = metal_graph_encode_output_head_pre(graphs[lane], model, weights);
     }
     if (ok) ok = ds4_gpu_end_commands() != 0;
+    if (ok && prof.on) {
+        const double head = now_sec() - prof.t0;
+        const double tot = prof.pre_attn + prof.lane_attn + prof.batched_attn_out +
+                           prof.lane_moe + prof.batched_shared + head;
+        const double lane_serial = prof.lane_attn + prof.lane_moe;
+        fprintf(stderr,
+                "ds4: batch stage lanes=%u pre_attn=%.1f(%.0f%%) lane_attn=%.1f(%.0f%%) "
+                "batched_attn_out=%.1f(%.0f%%) lane_moe=%.1f(%.0f%%) "
+                "batched_shared=%.1f(%.0f%%) head=%.1f(%.0f%%) total=%.1f ms "
+                "per_lane_serial=%.0f%%\n",
+                n_lanes,
+                prof.pre_attn * 1000.0, 100.0 * prof.pre_attn / tot,
+                prof.lane_attn * 1000.0, 100.0 * prof.lane_attn / tot,
+                prof.batched_attn_out * 1000.0, 100.0 * prof.batched_attn_out / tot,
+                prof.lane_moe * 1000.0, 100.0 * prof.lane_moe / tot,
+                prof.batched_shared * 1000.0, 100.0 * prof.batched_shared / tot,
+                head * 1000.0, 100.0 * head / tot,
+                tot * 1000.0,
+                100.0 * lane_serial / tot);
+    }
     if (!ok && ds4_gpu_synchronize() == 0) {
         fprintf(stderr, "ds4: Metal synchronize after layer-major batch eval failure also failed\n");
     }
