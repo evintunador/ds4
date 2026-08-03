@@ -28886,18 +28886,26 @@ int ds4_session_eval_speculative_argmax(ds4_session *s, int first_token,
      * logits.  --quality / DS4_MTP_STRICT selects the exact decode verifier,
      * which preserves the one-token target stream but is not a speed win.
      *
-     * Cost note, measured on M5 Max Q2 via DS4_MTP_TIMING (normalized against
-     * the margin-skip path, whose "verify" field is literally one ordinary
-     * decode): a draft costs ~0.1 decodes, but this two-token verify costs
-     * ~1.6.  A fully accepted cycle therefore buys 3 tokens for ~2.75 decodes
-     * of work -- a ~9% win -- while every declined or partly accepted cycle
-     * loses.  That ratio, not the drafter and not MTP acceptance, is what caps
-     * the whole path; K=2 pays the fixed overhead of the chunked-prefill
-     * kernels this verifier is built on (they are sized for prefill_chunk-wide
-     * work).  Rebuilding it on the lane-batched decode kernels, which already
-     * do B lanes x 1 token efficiently at small B, is the way to make
-     * speculation pay here -- and the same B x K shape is what batched decode
-     * would need to run with MTP at all.
+     * Cost note, measured on M5 Max Q2 via DS4_MTP_TIMING and normalized
+     * against one ordinary decode (25.2 ms; the margin-skip path's fallback
+     * decode calibrates it): draft 0.17, verify K=2 1.59, verify K=3 1.87,
+     * prefix replay 1.35.  A verify ought to cost ~1 decode -- weights are read
+     * once, only per-token compute scales -- so K=2 at 1.59 means a fully
+     * accepted cycle buys 3 tokens for ~2.8 decodes, a ~9% win, while every
+     * declined or partly accepted cycle loses.  That ratio, not the drafter and
+     * not MTP's accuracy, is what caps the whole path: K=2 pays the fixed
+     * overhead of the chunked-prefill kernels this verifier is built on, which
+     * are sized for prefill_chunk-wide work.  Rebuilding it on the lane-batched
+     * decode kernels, which already do B lanes x 1 token efficiently at small
+     * B, is the fix -- and the same B x K shape is what batched decode would
+     * need to run with MTP at all.
+     *
+     * This is also why depth stays at 2 in practice: past 2 the prefix1 capture
+     * below is disabled, so each partial accept replays the accepted prefix
+     * through a SECOND full verifier pass (1.35 decodes), and partial accepts
+     * are 85% of cycles at depth 3.  Measured: -2.7% at depth 2 against
+     * baseline, -36.8% at depth 3.  The frontier snapshot is a red herring at
+     * 0.3 ms.
      */
     const bool use_decode2_exact =
         draft_n == 2 && strict_mtp && getenv("DS4_MTP_BATCH_VERIFY") == NULL;

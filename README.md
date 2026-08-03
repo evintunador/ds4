@@ -728,12 +728,23 @@ answers. `--mtp MTP.gguf --mtp-draft 2` enables the optional MTP speculative
 path; it is useful only for greedy decoding and uses a confidence gate
 (`--mtp-margin`) to avoid slow partial accepts.
 
-`--mtp-draft 2` is the only depth worth using. At depth 2 the verifier can
-commit a partial accept by copying a few small per-layer frontiers; any deeper
-draft forces a full frontier snapshot on every cycle, and throughput drops
-steeply. The gap is large enough to be unambiguous, though the per-depth
-numbers previously quoted here were measured with a confounded sweep and have
-been withdrawn pending a clean re-measurement.
+`--mtp-draft 2` is the only depth worth using. Measured on M5 Max Q2, prose,
+on AC power, three counterbalanced replicates per config (non-MTP baseline
+39.29 t/s = 100%):
+
+| depth | t/s | vs baseline |
+|-------|-----|-------------|
+| 2     | 38.22 | -2.7%  |
+| 3     | 24.85 | -36.8% |
+| 4     | 23.96 | -39.0% |
+
+The cliff between 2 and 3 is the partial-accept path, not the draft depth as
+such. At depth 2 a partial accept is committed by `spec_frontier_commit_prefix1`,
+a small per-layer frontier copy captured during the verify. Deeper drafts
+disable that capture, so every partial accept instead restores the snapshot and
+re-runs the whole verifier to replay the accepted prefix — and partial accepts
+are the common case (85% of cycles at depth 3). The frontier snapshot itself is
+irrelevant, at 0.3 ms.
 
 `--mtp-margin F` gates whether a speculative cycle is attempted at all. After
 MTP drafts the second token, the verifier compares the MTP head's own top-two
@@ -744,12 +755,22 @@ stream either way. It only takes effect at `--mtp-draft 2` and without
 `--quality`, so it is inert at other depths. Observed gaps are mostly well
 under the default of 3, so the gate declines most cycles it sees.
 
-Why the win is small: measured against one ordinary decode, an MTP draft costs
-about 0.1 decodes but the two-token verify costs about 1.6, so even a fully
-accepted cycle only returns 3 tokens for 2.75 decodes of work. The verifier
-runs on the chunked-prefill kernels, which are tuned for thousand-token chunks
-rather than K=2. Until it is rebuilt on the lane-batched decode kernels, the
-confidence gate is mostly limiting the damage from an over-priced verify.
+Why the win is small, in units of one ordinary decode (25.2 ms measured; the
+margin-skip path's own fallback decode provides the calibration):
+
+    draft         0.17
+    verify K=2    1.59
+    verify K=3    1.87
+    replay K>2    1.35
+
+A verify ought to cost about one decode — the weights are read once and only
+the per-token compute scales — but K=2 costs 1.59, so even a fully accepted
+cycle returns 3 tokens for ~2.8 decodes of work. That ratio, not the drafter
+and not MTP's accuracy, is what caps the whole path. The verifier is built on
+the chunked-prefill kernels, which carry fixed overhead sized for
+`prefill_chunk`-wide work rather than K=2. Rebuilding it on the lane-batched
+decode kernels is the fix; the confidence gate is currently limiting the damage
+from an over-priced verify rather than adding value of its own.
 
 ## Server
 
