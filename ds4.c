@@ -22182,6 +22182,16 @@ static bool metal_graph_verify_suffix_tops(
     const uint32_t top_rows = n_tokens > 1 ? n_tokens - 1 : 0;
     if (top_rows && !row_tops) return false;
 
+    /* Sub-phase timing for the speculative verifier.  The verify is the single
+     * cost that decides whether speculation pays at all (see the cost note in
+     * ds4_session_eval_speculative_argmax), and at K=2 it is dominated by fixed
+     * overhead rather than by the layer math, so the breakdown has to be
+     * visible to tune it.  Shares DS4_MTP_TIMING with the cycle-level lines. */
+    const bool vtime = getenv("DS4_MTP_TIMING") != NULL;
+    const double v_t0 = vtime ? now_sec() : 0.0;
+    double v_upload = v_t0, v_grow = v_t0, v_scratch = v_t0, v_layers = v_t0,
+           v_head = v_t0;
+
     bool ok = metal_graph_upload_prompt_tokens(g->prefill_tokens, prompt, start, n_tokens);
     if (ok) ok = metal_graph_upload_prompt_embeddings_hc(g->batch_cur_hc,
                                                          g->prefill_tokens,
@@ -22191,13 +22201,16 @@ static bool metal_graph_verify_suffix_tops(
                                                          start,
                                                          n_tokens);
     if (!ok) return false;
+    if (vtime) v_upload = now_sec();
 
     /* The batched layer encode below appends up to n_tokens positions worth of
      * compressed rows and can hit bulk indexer scoring.  Both the comp caches
      * and the shared scratch workspace must be grown here, while no command
      * batch is active: metal_graph_grow_comp() frees the old device buffers. */
     if (!metal_graph_grow_comp_span(g, start, n_tokens)) return false;
+    if (vtime) v_grow = now_sec();
     if (!metal_graph_prefill_scratch_reserve(g, start, n_tokens)) return false;
+    if (vtime) v_scratch = now_sec();
 
     const bool saved_capture = g->spec_capture_prefix1;
     g->spec_capture_prefix1 = capture_prefix1 && n_tokens == 2;
@@ -22215,6 +22228,7 @@ static bool metal_graph_verify_suffix_tops(
     else (void)ds4_gpu_synchronize();
     g->spec_capture_prefix1 = saved_capture;
     if (!ok) return false;
+    if (vtime) v_layers = now_sec();
 
     ok = ds4_gpu_begin_commands() != 0;
     if (ok) ok = metal_graph_encode_output_head_batch(g,
@@ -22243,6 +22257,7 @@ static bool metal_graph_verify_suffix_tops(
     }
     if (ok) ok = ds4_gpu_end_commands() != 0;
     else (void)ds4_gpu_synchronize();
+    if (vtime) v_head = now_sec();
     if (ok && top_rows) {
         ok = ds4_gpu_tensor_read(g->comp_selected,
                                    0,
@@ -22254,6 +22269,20 @@ static bool metal_graph_verify_suffix_tops(
                                    0,
                                    row_logits,
                                    (uint64_t)n_tokens * DS4_N_VOCAB * sizeof(row_logits[0])) != 0;
+    }
+    if (vtime) {
+        const double done = now_sec();
+        fprintf(stderr,
+                "ds4: mtp verify-phases K=%u upload=%.3f grow=%.3f scratch=%.3f "
+                "layers=%.3f head=%.3f readback=%.3f total=%.3f ms\n",
+                n_tokens,
+                (v_upload - v_t0) * 1000.0,
+                (v_grow - v_upload) * 1000.0,
+                (v_scratch - v_grow) * 1000.0,
+                (v_layers - v_scratch) * 1000.0,
+                (v_head - v_layers) * 1000.0,
+                (done - v_head) * 1000.0,
+                (done - v_t0) * 1000.0);
     }
     return ok;
 }
