@@ -138,10 +138,18 @@ GGUF for Flash. It can be used with q2-imatrix, q2-q4-imatrix, and q4-imatrix,
 but must be enabled explicitly with `--mtp`. The current MTP/speculative
 decoding path is still experimental and correctness-gated. Its value depends
 on how predictable the output is: on M5 Max Q2 with `--mtp-draft 2`, code
-generation measured about +11% tokens/s while free-form prose measured about
--4%. Keep the draft depth at 2 — deeper drafts fall off a cliff (see below).
+generation measured about +2.5% tokens/s while free-form prose measured about
+-4%. Keep the draft depth at 2 — deeper drafts are much slower (see below).
 Note that `--mtp` and batched decode are mutually exclusive, so enabling it on
 `ds4-server` turns off continuous batching.
+
+Decode throughput itself is not content-dependent — a fixed 6-of-256 experts
+are read per token whatever the text is, and prose and code baselines measure
+within 0.2% of each other. Any apparent prompt-type difference in a benchmark
+is a measurement artifact. These runs are sensitive enough to thermal state
+and to AC-vs-battery power that a sequential sweep will attribute heat soak to
+whatever config happens to run last: measure on AC power, interleave the
+configs being compared, and cool down between runs.
 
 Then build:
 
@@ -722,11 +730,26 @@ path; it is useful only for greedy decoding and uses a confidence gate
 
 `--mtp-draft 2` is the only depth worth using. At depth 2 the verifier can
 commit a partial accept by copying a few small per-layer frontiers; any deeper
-draft forces a full frontier snapshot on every cycle, and measured throughput
-drops steeply (M5 Max Q2, prose: 37.0 t/s at depth 2, 22.5 at 3, 16.8 at 8,
-against a 38.6 t/s non-MTP baseline). `--mtp-margin` only takes effect at
-depth 2; the default of 3 is a good prose setting and 1 measured slightly
-better on code, while 0 (gate disabled) and 6 were both worse on either.
+draft forces a full frontier snapshot on every cycle, and throughput drops
+steeply. The gap is large enough to be unambiguous, though the per-depth
+numbers previously quoted here were measured with a confounded sweep and have
+been withdrawn pending a clean re-measurement.
+
+`--mtp-margin F` gates whether a speculative cycle is attempted at all. After
+MTP drafts the second token, the verifier compares the MTP head's own top-two
+logits; if that gap is below F, it skips the two-token verify and falls back
+to one ordinary decode, committing a single token. It is a drafter-confidence
+predictor, not a correctness knob — the target model still defines the output
+stream either way. It only takes effect at `--mtp-draft 2` and without
+`--quality`, so it is inert at other depths. Observed gaps are mostly well
+under the default of 3, so the gate declines most cycles it sees.
+
+Why the win is small: measured against one ordinary decode, an MTP draft costs
+about 0.1 decodes but the two-token verify costs about 1.6, so even a fully
+accepted cycle only returns 3 tokens for 2.75 decodes of work. The verifier
+runs on the chunked-prefill kernels, which are tuned for thousand-token chunks
+rather than K=2. Until it is rebuilt on the lane-batched decode kernels, the
+confidence gate is mostly limiting the damage from an over-priced verify.
 
 ## Server
 

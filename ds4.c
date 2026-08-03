@@ -28885,6 +28885,19 @@ int ds4_session_eval_speculative_argmax(ds4_session *s, int first_token,
      * a different greedy token when batched reductions perturb nearly-tied
      * logits.  --quality / DS4_MTP_STRICT selects the exact decode verifier,
      * which preserves the one-token target stream but is not a speed win.
+     *
+     * Cost note, measured on M5 Max Q2 via DS4_MTP_TIMING (normalized against
+     * the margin-skip path, whose "verify" field is literally one ordinary
+     * decode): a draft costs ~0.1 decodes, but this two-token verify costs
+     * ~1.6.  A fully accepted cycle therefore buys 3 tokens for ~2.75 decodes
+     * of work -- a ~9% win -- while every declined or partly accepted cycle
+     * loses.  That ratio, not the drafter and not MTP acceptance, is what caps
+     * the whole path; K=2 pays the fixed overhead of the chunked-prefill
+     * kernels this verifier is built on (they are sized for prefill_chunk-wide
+     * work).  Rebuilding it on the lane-batched decode kernels, which already
+     * do B lanes x 1 token efficiently at small B, is the way to make
+     * speculation pay here -- and the same B x K shape is what batched decode
+     * would need to run with MTP at all.
      */
     const bool use_decode2_exact =
         draft_n == 2 && strict_mtp && getenv("DS4_MTP_BATCH_VERIFY") == NULL;
