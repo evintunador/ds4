@@ -11,7 +11,7 @@
 # files, so grep works across the whole seed.
 #
 # Run detached (survives terminal/agent teardown):
-#   cd ~/dev/ds4_custom-batching && nohup sh tests/run_full92_ci.sh \
+#   cd ~/repos/evintunador/ds4_custom-batching && nohup sh tests/run_full92_ci.sh \
 #     > tests/eval-ci/full92_runner.log 2>&1 & disown
 set -e
 cd "$(dirname "$0")/.."
