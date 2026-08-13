@@ -36871,6 +36871,7 @@ struct ds4_engine {
     bool glm_mtp_timing;
     bool dspark;
     bool dspark_strict;
+    bool dspark_sampling;
     bool cuda_tensor_parallel;
     bool glm_tp_token_prefill;
     bool ssd_streaming;
@@ -50969,6 +50970,10 @@ bool ds4_engine_has_mtp(ds4_engine *e) {
            e->mtp_ready;
 }
 
+bool ds4_engine_dspark_sampling(ds4_engine *e) {
+    return e && e->dspark_sampling;
+}
+
 int ds4_engine_mtp_draft_tokens(ds4_engine *e) {
     if (e && DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA) {
         return e->glm_mtp && DS4_N_NEXTN_PREDICT != 0 ? 2 : 0;
@@ -57150,6 +57155,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
     e->glm_mtp_timing = opt->glm_mtp_timing;
     e->dspark = opt->dspark;
     e->dspark_strict = opt->dspark_strict;
+    e->dspark_sampling = opt->dspark_sampling;
     e->cuda_tensor_parallel = opt->cuda_tensor_parallel;
     e->glm_tp_token_prefill = opt->tp.glm_token_prefill;
     e->ssd_streaming = opt->ssd_streaming;
@@ -57185,6 +57191,12 @@ static int ds4_engine_open_internal(ds4_engine **out,
     }
     if (opt->dspark && (!opt->mtp_path || !opt->mtp_path[0])) {
         fprintf(stderr, "ds4: --dspark requires --mtp FILE\n");
+        free(e);
+        *out = NULL;
+        return 1;
+    }
+    if (opt->dspark_sampling && !opt->dspark) {
+        fprintf(stderr, "ds4: --dspark-sampling requires --dspark\n");
         free(e);
         *out = NULL;
         return 1;
@@ -62577,6 +62589,22 @@ int ds4_sessions_eval_batch_with_prefill(
 }
 
 #ifndef DS4_NO_GPU
+/* Sampled verification context (--dspark-sampling).  NULL means greedy
+ * argmax verification.  When set, each drafted position is verified by
+ * drawing one sample from the target row's post-transform distribution:
+ * the token the target actually samples.  A draw equal to the draft accepts
+ * it; the first differing draw is the emitted replacement, handed back via
+ * forced_next.  Emitting the drawn token (never redrawing) is what makes
+ * the scheme exact for any temperature. */
+typedef struct {
+    float temperature;
+    int top_k;
+    float top_p;
+    float min_p;
+    uint64_t *rng;
+    int *forced_next;   /* out: replacement token, -1 when unset */
+} ds4_dspark_sampling_ctx;
+
 static int ds4_session_eval_dspark_speculative_argmax(
         ds4_session *s,
         int          n_accept,
@@ -62584,6 +62612,7 @@ static int ds4_session_eval_dspark_speculative_argmax(
         int          eos_token,
         int         *accepted,
         int          accepted_cap,
+        const ds4_dspark_sampling_ctx *sp,
         char        *err,
         size_t       errlen) {
     const bool spec_log = getenv("DS4_DSPARK_SPEC_LOG") != NULL;
@@ -62677,8 +62706,17 @@ static int ds4_session_eval_dspark_speculative_argmax(
     s->dspark_draft_valid = false;
     s->dspark_draft_len = 0;
 
-    const int target_top = sample_argmax(s->logits, DS4_N_VOCAB);
+    /* Position-0 acceptance.  Greedy: the draft must equal the argmax.
+     * Sampled: draw the target's actual sample for this position; a match
+     * accepts the draft, a mismatch IS the next token (forced_next) — the
+     * draw must be emitted, not redrawn, for the distribution to stay
+     * exact. */
+    const int target_top = sp
+        ? ds4_sample_logits(s->logits, (int)DS4_N_VOCAB, sp->temperature,
+                            sp->top_k, sp->top_p, sp->min_p, sp->rng)
+        : sample_argmax(s->logits, DS4_N_VOCAB);
     if (target_top != drafts[0]) {
+        if (sp && sp->forced_next) *sp->forced_next = target_top;
         if (stats_enabled) {
             s->dspark_stats.first_misses++;
             ds4_dspark_stats_note_len(s->dspark_stats.accepted_len_hist, 0);
@@ -62754,10 +62792,40 @@ static int ds4_session_eval_dspark_speculative_argmax(
     }
 
     int commit_drafts = 0;
-    if (ok) {
+    int rejected_choice = -1;
+    if (ok && !sp) {
         commit_drafts = 1;
         for (int i = 1; i < draft_n; i++) {
             if (row_tops[i - 1] != drafts[i]) break;
+            commit_drafts++;
+        }
+    } else if (ok) {
+        /* Sampled verification: row i-1 logits are the target distribution
+         * for drafts[i]'s position.  Draw the target's sample; equality
+         * accepts the draft, the first differing draw becomes the emitted
+         * replacement.  Rows are read individually — spec_logits holds every
+         * verified row, and later prefix/final reads re-read their own row,
+         * so clobbering row_logits per iteration is safe. */
+        commit_drafts = 1;
+        for (int i = 1; i < draft_n; i++) {
+            const double row_t0 = stats_enabled ? now_sec() : 0.0;
+            const bool row_ok = metal_graph_read_spec_logits_row(
+                    &s->graph, (uint32_t)(i - 1), row_logits);
+            if (stats_enabled) {
+                s->dspark_stats.verify_read_ms +=
+                    (now_sec() - row_t0) * 1000.0;
+            }
+            if (!row_ok) {
+                ok = false;   /* verifier-unavailable path rolls back below */
+                break;
+            }
+            const int z = ds4_sample_logits(row_logits, (int)DS4_N_VOCAB,
+                                            sp->temperature, sp->top_k,
+                                            sp->top_p, sp->min_p, sp->rng);
+            if (z != drafts[i]) {
+                rejected_choice = z;
+                break;
+            }
             commit_drafts++;
         }
     }
@@ -62859,6 +62927,13 @@ static int ds4_session_eval_dspark_speculative_argmax(
                 ds4_dspark_stats_note_len(
                         s->dspark_stats.accepted_len_hist,
                         (uint32_t)emitted_drafts);
+            }
+            /* The rejection draw is the next token; the caller must emit it
+             * rather than resampling (unless the prefix already ended the
+             * generation at eos). */
+            if (sp && sp->forced_next && rejected_choice >= 0 &&
+                accepted[n_accept - 1] != eos_token) {
+                *sp->forced_next = rejected_choice;
             }
             ds4_session_dspark_scheduler_note(
                     s, (uint32_t)emitted_drafts, false,
@@ -62992,6 +63067,14 @@ static int ds4_session_eval_dspark_speculative_argmax(
         }
     } else if (stats_enabled) {
         ds4_dspark_stats_note_len(s->dspark_stats.accepted_len_hist, 0);
+    }
+    /* Replay fallback reaches here with the accepted prefix re-decoded and
+     * its final logits installed; the sampled rejection draw still stands
+     * for the position after that prefix. */
+    if (sp && sp->forced_next && rejected_choice >= 0 &&
+        replayed_drafts == commit_drafts &&
+        (n_accept == 0 || accepted[n_accept - 1] != eos_token)) {
+        *sp->forced_next = rejected_choice;
     }
     ds4_session_dspark_scheduler_note(
             s,
@@ -66053,6 +66136,7 @@ int ds4_session_eval_speculative_argmax(ds4_session *s, int first_token,
                                                           eos_token,
                                                           accepted,
                                                           accepted_cap,
+                                                          NULL,
                                                           err,
                                                           errlen);
     }
@@ -66669,6 +66753,70 @@ int ds4_session_eval_speculative_argmax(ds4_session *s, int first_token,
     }
     return n_accept;
 #endif
+}
+
+int ds4_session_eval_speculative_sampled(ds4_session *s, int first_token,
+                                         int max_tokens, int eos_token,
+                                         float temperature, int top_k,
+                                         float top_p, float min_p,
+                                         uint64_t *rng, int *forced_next,
+                                         int *accepted, int accepted_cap,
+                                         char *err, size_t errlen) {
+    if (forced_next) *forced_next = -1;
+    if (!s || max_tokens <= 0 || !accepted || accepted_cap <= 0) return 0;
+#ifndef DS4_NO_GPU
+    ds4_engine *e = s->engine;
+    const bool spec_ok = e &&
+        !s->distributed &&
+        !ds4_session_is_cpu(s) &&
+        !ds4_session_is_glm(s) &&
+        !e->tp.active &&
+        e->support_kind == DS4_SUPPORT_DSPARK &&
+        e->dspark && e->dspark_sampling &&
+        !e->quality && !e->dspark_strict &&
+        rng != NULL && forced_next != NULL;
+    if (spec_ok) {
+        bool can_prepare = first_token != eos_token && max_tokens > 1 &&
+                           accepted_cap > 1;
+        bool tail_skip = false;
+        if (can_prepare && ds4_dspark_scheduler_enabled()) {
+            const uint32_t tail_min = ds4_dspark_scheduler_tail_min_tokens();
+            if (tail_min != 0 && (uint32_t)max_tokens < tail_min) {
+                can_prepare = false;
+                tail_skip = true;
+                if (ds4_dspark_stats_enabled()) s->dspark_stats.tail_skips++;
+            }
+        }
+        if (ds4_session_eval_probe_tp(s, first_token, can_prepare,
+                                      err, errlen) != 0) return -1;
+        int n_accept = 0;
+        accepted[n_accept++] = first_token;
+        if (first_token == eos_token || max_tokens == 1 ||
+            n_accept >= accepted_cap || tail_skip) return n_accept;
+        ds4_dspark_sampling_ctx sp = {
+            .temperature = temperature,
+            .top_k = top_k,
+            .top_p = top_p,
+            .min_p = min_p,
+            .rng = rng,
+            .forced_next = forced_next,
+        };
+        return ds4_session_eval_dspark_speculative_argmax(s, n_accept,
+                                                          max_tokens,
+                                                          eos_token,
+                                                          accepted,
+                                                          accepted_cap,
+                                                          &sp,
+                                                          err,
+                                                          errlen);
+    }
+#else
+    (void)eos_token; (void)temperature; (void)top_k; (void)top_p;
+    (void)min_p; (void)rng;
+#endif
+    if (ds4_session_eval(s, first_token, err, errlen) != 0) return -1;
+    accepted[0] = first_token;
+    return 1;
 }
 
 void ds4_session_invalidate(ds4_session *s) {

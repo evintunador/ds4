@@ -150,6 +150,7 @@ typedef struct {
     bool glm_mtp_timing;
     bool dspark;
     bool dspark_strict;
+    bool dspark_sampling;
     bool dspark_confidence_threshold_set;
     bool cuda_tensor_parallel;
     bool ssd_streaming;
@@ -407,6 +408,27 @@ int ds4_session_eval_speculative_argmax(ds4_session *s, int first_token,
                                         int max_tokens, int eos_token,
                                         int *accepted, int accepted_cap,
                                         char *err, size_t errlen);
+/* Exact speculative SAMPLING over the DSpark drafter (--dspark-sampling).
+ * Verification draws one sample per drafted position from the target
+ * model's post-transform distribution (temperature/top-k/top-p/min-p, same
+ * transform as ds4_session_sample): a draw that matches the draft accepts
+ * it, the first mismatching draw is itself the emitted replacement token
+ * (returned via *forced_next, -1 when unset), so the output distribution is
+ * exactly the target sampling distribution at any temperature.  first_token
+ * must be the caller's own sample from the current session logits.  When
+ * speculation is unavailable (non-DSpark support, CPU/distributed/GLM, TP,
+ * strict/quality, or the engine was opened without dspark_sampling) this
+ * degrades to a plain single-token eval.  The caller must feed *forced_next,
+ * when set, as the next token instead of sampling — dropping it would bias
+ * the distribution. */
+int ds4_session_eval_speculative_sampled(ds4_session *s, int first_token,
+                                         int max_tokens, int eos_token,
+                                         float temperature, int top_k,
+                                         float top_p, float min_p,
+                                         uint64_t *rng, int *forced_next,
+                                         int *accepted, int accepted_cap,
+                                         char *err, size_t errlen);
+bool ds4_engine_dspark_sampling(ds4_engine *e);
 /* TP worker side of a mirrored speculative-verify block: run its half of the
  * batch verify for KV side effects, then obey the leader's commit frame
  * (keep, or roll back and replay). Only called from ds4_tp_worker_run. */

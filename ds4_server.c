@@ -11630,6 +11630,11 @@ decode_again:
     size_t think_recovery_scan_from = 0;
     dsml_decode_tracker dsml_tracker;
     dsml_decode_tracker_init(&dsml_tracker);
+    /* Rejection draw carried over from a sampled-speculation cycle
+     * (--dspark-sampling): the target model's actual sample for the next
+     * position.  It must be emitted, not redrawn — see
+     * ds4_session_eval_speculative_sampled. */
+    int spec_forced_next = -1;
 
     server_generation_enter(s);
     while (!g_stop_requested && !job_cancelled(j) && completion < max_tokens &&
@@ -11657,8 +11662,19 @@ decode_again:
         if (in_tool_call && !dsml_decode_state_uses_payload_sampling(dsml_state)) {
             temperature = 0.0f;
         }
-        int token = ds4_session_sample(slot->session, temperature, top_k,
+        int token;
+        if (spec_forced_next >= 0 && temperature > 0.0f) {
+            token = spec_forced_next;
+            spec_forced_next = -1;
+        } else {
+            /* A pending rejection draw is discarded only when the sampling
+             * regime changed under it (e.g. accepted tokens opened a
+             * tool-call payload, which samples greedily): the draw was made
+             * under the wrong distribution and the payload rule wins. */
+            spec_forced_next = -1;
+            token = ds4_session_sample(slot->session, temperature, top_k,
                                        top_p, min_p, &rng);
+        }
         if (ds4_token_is_stop_for_think_mode(s->engine,
                                              token,
                                              j->req.think_mode)) {
@@ -11680,6 +11696,27 @@ decode_again:
                                                        (int)(sizeof(toks) / sizeof(toks[0])),
                                                        err,
                                                        sizeof(err));
+            if (ntok < 0) {
+                finish = "error";
+                break;
+            }
+        } else if (!s->batched_mode && temperature > 0.0f &&
+                   ds4_engine_dspark_sampling(s->engine) &&
+                   ds4_engine_mtp_draft_tokens(s->engine) > 1 &&
+                   getenv("DS4_MTP_SPEC_DISABLE") == NULL)
+        {
+            ntok = ds4_session_eval_speculative_sampled(
+                    slot->session,
+                    token,
+                    max_tokens - completion,
+                    ds4_token_eos(s->engine),
+                    temperature, top_k, top_p, min_p,
+                    &rng,
+                    &spec_forced_next,
+                    toks,
+                    (int)(sizeof(toks) / sizeof(toks[0])),
+                    err,
+                    sizeof(err));
             if (ntok < 0) {
                 finish = "error";
                 break;
@@ -13132,6 +13169,9 @@ static server_config parse_options(int argc, char **argv) {
             c.engine.glm_mtp_timing = true;
         } else if (!strcmp(arg, "--dspark")) {
             c.engine.dspark = true;
+        } else if (!strcmp(arg, "--dspark-sampling")) {
+            c.engine.dspark = true;
+            c.engine.dspark_sampling = true;
         } else if (!strcmp(arg, "--dspark-confidence")) {
             c.engine.dspark = true;
             c.engine.dspark_confidence_threshold =
