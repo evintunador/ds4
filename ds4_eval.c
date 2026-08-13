@@ -1211,6 +1211,7 @@ typedef struct {
     uint32_t prefill_chunk;
     uint32_t ssd_streaming_cache_experts;
     uint64_t ssd_streaming_cache_bytes;
+    uint32_t ssd_streaming_full_layers;
     uint32_t ssd_streaming_preload_experts;
     uint64_t simulate_used_memory_bytes;
     int soft_limit_reply_budget;
@@ -1223,6 +1224,7 @@ typedef struct {
     bool quality;
     bool ssd_streaming;
     bool ssd_streaming_cold;
+    bool ssd_streaming_full_layers_set;
     bool self_test_extractors;
 } eval_config;
 
@@ -1441,6 +1443,16 @@ static int parse_int_arg(const char *s, const char *opt) {
     return (int)v;
 }
 
+static int parse_nonnegative_int_arg(const char *s, const char *opt) {
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (s[0] == '\0' || *end != '\0' || v < 0 || v > INT_MAX) {
+        fprintf(stderr, "ds4-eval: invalid value for %s: %s\n", opt, s);
+        exit(2);
+    }
+    return (int)v;
+}
+
 static uint64_t parse_u64_arg(const char *s, const char *opt) {
     char *end = NULL;
     unsigned long long v = strtoull(s, &end, 10);
@@ -1605,6 +1617,10 @@ static eval_config parse_options(int argc, char **argv) {
             }
             c.ssd_streaming_cache_experts = experts;
             c.ssd_streaming_cache_bytes = bytes;
+        } else if (!strcmp(arg, "--ssd-streaming-full-layers")) {
+            int v = parse_nonnegative_int_arg(need_arg(&i, argc, argv, arg), arg);
+            c.ssd_streaming_full_layers = (uint32_t)v;
+            c.ssd_streaming_full_layers_set = true;
         } else if (!strcmp(arg, "--ssd-streaming-preload-experts")) {
             int v = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
             if (v <= 0) {
@@ -3651,10 +3667,11 @@ static int next_pending_case(eval_ui *ui, int start);
 /* ------------------------------------------------ batched plain runner
  *
  * --batch N drives N concurrent decode lanes through
- * ds4_session_eval_batch() with continuous admission: a retired lane
+ * ds4_sessions_eval_batch() with continuous admission: a retired lane
  * (EOS/cap) immediately prefills the next pending case.  Per-case RNG
- * plus bitwise lane-batched kernels mean every case must reproduce the
- * exact token stream of a B=1 run; diffing the traces IS the batching
+ * plus exact batched decode (native batched kernels where supported,
+ * ordered fallback otherwise) mean every case must reproduce the exact
+ * token stream of a B=1 run; diffing the traces IS the batching
  * quality check.  Plain mode only; trace blocks are written in
  * completion order (batch traces are not prefix-resumable).
  *
@@ -3888,21 +3905,20 @@ static int run_batched_cases(ds4_engine *engine, ds4_session **sessions,
             }
         }
         uint32_t n_active = 0;
-        ds4_session *step_sessions[8];
-        int step_tokens[8];
+        ds4_decode_item step_items[8];
         int step_lane[8];
         for (int i = 0; i < nlanes; i++) {
             if (lanes[i].idx < 0) continue;
-            step_sessions[n_active] = lanes[i].session;
-            step_tokens[n_active] = lanes[i].last_token;
+            step_items[n_active].session = lanes[i].session;
+            step_items[n_active].token = lanes[i].last_token;
             step_lane[n_active] = i;
             n_active++;
         }
         if (n_active == 0 || fatal) break;
 
         char err[256];
-        if (ds4_session_eval_batch(step_sessions, step_tokens, n_active,
-                                   err, sizeof(err)) != 0) {
+        if (ds4_sessions_eval_batch(step_items, (int)n_active,
+                                    err, sizeof(err)) != 0) {
             fprintf(stderr, "ds4-eval: batched decode failed: %s\n", err);
             fatal = true;
             break;
@@ -4088,7 +4104,6 @@ static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
     if (!tty && plain_in_think) plain_set_thinking_color(use_plain_color);
     tui_refresh(ui, "thinking");
 
-    const int eos = ds4_token_eos(engine);
     double t0 = ui->phase_start_sec;
     int forced_close_pos = -1;
     for (int i = 0; i < generation_limit; i++) {
@@ -4190,7 +4205,7 @@ static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
         if (token < 0)
             token = ds4_session_sample(session, cfg->temperature, 0,
                                        cfg->top_p, cfg->min_p, rng);
-        if (token == eos) break;
+        if (ds4_token_is_stop(engine, token)) break;
         if (close_kind != EVAL_THINK_CLOSE_NONE &&
             think_close.kind == EVAL_THINK_CLOSE_NONE) {
             think_close.kind = close_kind;
@@ -4348,11 +4363,13 @@ static int parse_case_sequence(const char *arg, int ncases, int **seq_out, int *
 
 static void log_context_memory(ds4_backend backend,
                                int         ctx_size,
-                               uint32_t    prefill_chunk) {
+                               uint32_t    prefill_chunk,
+                               bool        ssd_streaming) {
     ds4_context_memory m =
-        ds4_context_memory_estimate_with_prefill(backend,
-                                                 ctx_size,
-                                                 prefill_chunk);
+        ds4_context_memory_estimate_with_prefill_mode(backend,
+                                                      ctx_size,
+                                                      prefill_chunk,
+                                                      ssd_streaming);
     fprintf(stderr,
             "ds4-eval: context buffers %.2f MiB (ctx=%d, backend=%s, prefill_chunk=%u, raw_kv_rows=%u, compressed_kv_rows=%u)\n",
             (double)m.total_bytes / (1024.0 * 1024.0),
@@ -4480,18 +4497,21 @@ int main(int argc, char **argv) {
         .mtp_path = cfg.mtp_path,
         .backend = cfg.backend,
         .n_threads = cfg.threads,
+        .context_size = cfg.ctx_size > 0 ? cfg.ctx_size : 0,
         .mtp_draft_tokens = 1,
         .mtp_margin = 3.0f,
         .power_percent = cfg.power_percent,
         .prefill_chunk = cfg.prefill_chunk,
         .ssd_streaming_cache_experts = cfg.ssd_streaming_cache_experts,
         .ssd_streaming_cache_bytes = cfg.ssd_streaming_cache_bytes,
+        .ssd_streaming_full_layers = cfg.ssd_streaming_full_layers,
         .ssd_streaming_preload_experts = cfg.ssd_streaming_preload_experts,
         .simulate_used_memory_bytes = cfg.simulate_used_memory_bytes,
         .warm_weights = cfg.warm_weights,
         .quality = cfg.quality,
         .ssd_streaming = cfg.ssd_streaming,
         .ssd_streaming_cold = cfg.ssd_streaming_cold,
+        .ssd_streaming_full_layers_set = cfg.ssd_streaming_full_layers_set,
         .distributed = cfg.dist,
     };
     char dist_err[256];
@@ -4531,7 +4551,10 @@ int main(int argc, char **argv) {
     fprintf(stderr, "ds4-eval: model shape %s\n", ds4_engine_model_name(engine));
     eval_warn_think_max_downgraded(&cfg);
     trace_write_header(trace, &cfg, ds4_engine_model_name(engine), ncases, max_prompt_tokens);
-    log_context_memory(cfg.backend, cfg.ctx_size, cfg.prefill_chunk);
+    log_context_memory(cfg.backend,
+                       cfg.ctx_size,
+                       cfg.prefill_chunk,
+                       cfg.ssd_streaming);
 
     ds4_session *batch_sessions[8] = {0};
     const int n_batch_sessions = cfg.batch > 1 ? cfg.batch : 1;
@@ -4546,16 +4569,6 @@ int main(int argc, char **argv) {
         }
     }
     ds4_session *session = batch_sessions[0];
-    if (cfg.batch > 1 && !ds4_engine_decode_batch_supported(engine)) {
-        fprintf(stderr,
-                "ds4-eval: --batch requires non-streaming Metal, Q8 output "
-                "head, MTP off, power 100, and diagnostics off\n");
-        for (int i = 0; i < n_batch_sessions; i++) ds4_session_free(batch_sessions[i]);
-        if (trace) fclose(trace);
-        ds4_engine_close(engine);
-        free(case_sequence);
-        return 1;
-    }
     if (cfg.dist.role == DS4_DISTRIBUTED_COORDINATOR &&
         wait_distributed_route(session) != 0)
     {

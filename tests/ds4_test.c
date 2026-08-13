@@ -5,6 +5,8 @@
 #include "../ds4_gpu.h"
 #include <math.h>
 
+bool ds4_test_dspark_cache_window_crop(void);
+
 static ds4_engine *test_engine_fast;
 static ds4_engine *test_engine_quality;
 
@@ -85,6 +87,16 @@ static void test_restore_canonical_streaming_prefill(
                      saved.batch_selected_addr);
 }
 
+static ds4_backend test_model_backend(void) {
+    const char *backend = getenv("DS4_TEST_BACKEND");
+    if (backend && !strcmp(backend, "cpu")) return DS4_BACKEND_CPU;
+#ifdef __APPLE__
+    return DS4_BACKEND_METAL;
+#else
+    return DS4_BACKEND_CUDA;
+#endif
+}
+
 static ds4_engine *test_open_engine(bool quality) {
     ds4_engine *engine = NULL;
     /* DS4_TEST_MTP loads the MTP head on the fast engine so the speculative
@@ -92,11 +104,7 @@ static ds4_engine *test_open_engine(bool quality) {
     const char *mtp = getenv("DS4_TEST_MTP");
     ds4_engine_options opt = {
         .model_path = test_model_path(),
-#ifdef __APPLE__
-        .backend = DS4_BACKEND_METAL,
-#else
-        .backend = DS4_BACKEND_CUDA,
-#endif
+        .backend = test_model_backend(),
         .quality = quality,
         .ssd_streaming = test_env_bool("DS4_TEST_SSD_STREAMING"),
         .ssd_streaming_cold = test_env_bool("DS4_TEST_SSD_STREAMING_COLD"),
@@ -137,6 +145,69 @@ static void test_close_engine(bool quality) {
 static uint64_t test_round_up_u64(uint64_t n, uint64_t align) {
     return (n + align - 1) & ~(align - 1);
 }
+
+static uint32_t test_float_ordered_u32(float value) {
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    return (bits & 0x80000000u) != 0 ? ~bits : bits | 0x80000000u;
+}
+
+typedef struct {
+    size_t mismatch_count;
+    uint32_t max_ulp;
+    float max_abs;
+} test_float_compare_stats;
+
+static test_float_compare_stats test_compare_float_bits(
+        const float *reference,
+        const float *actual,
+        size_t count) {
+    test_float_compare_stats stats = {0};
+    for (size_t i = 0; i < count; i++) {
+        if (memcmp(&reference[i], &actual[i], sizeof(float)) != 0) {
+            stats.mismatch_count++;
+        }
+
+        const uint32_t ref_ordered = test_float_ordered_u32(reference[i]);
+        const uint32_t actual_ordered = test_float_ordered_u32(actual[i]);
+        const uint32_t ulp = ref_ordered > actual_ordered
+            ? ref_ordered - actual_ordered
+            : actual_ordered - ref_ordered;
+        if (ulp > stats.max_ulp) stats.max_ulp = ulp;
+
+        const float abs_error = fabsf(reference[i] - actual[i]);
+        if (abs_error > stats.max_abs) stats.max_abs = abs_error;
+    }
+    return stats;
+}
+
+#if defined(__APPLE__)
+static const uint32_t test_copy_f32_patterns[] = {
+    0x00000000u, 0x80000000u, /* signed zero */
+    0x7f800000u, 0xff800000u, /* infinities */
+    0x7fc00000u, 0x7fc12345u, 0xffc54321u, 0x7fa00001u, /* NaNs */
+    0x00000001u, 0x007fffffu, 0x80000001u, 0x807fffffu, /* F32 subnormals */
+    0x32ffffffu, 0x33000000u, 0x33000001u,
+    0x337fffffu, 0x33800000u, 0x33800001u, /* minimum F16 subnormal boundary */
+    0x387fbfffu, 0x387fc000u, 0x387fffffu,
+    0x38800000u, 0x38800001u, /* maximum subnormal/minimum normal boundary */
+    0x3f800fffu, 0x3f801000u, 0x3f801001u,
+    0x3f802fffu, 0x3f803000u, 0x3f803001u, /* round-to-nearest ties */
+    0x477fdfffu, 0x477fe000u, 0x477fefffu,
+    0x477ff000u, 0x477ff001u, 0x47800000u, /* maximum/overflow boundary */
+    0xc77fe000u, 0xbf801000u, 0x3eaaaaabu, 0xbeaaaaabu,
+};
+
+static void test_fill_copy_f32_patterns(void *dst, uint32_t n, uint32_t salt) {
+    uint8_t *bytes = dst;
+    const uint32_t n_patterns =
+        (uint32_t)(sizeof(test_copy_f32_patterns) / sizeof(test_copy_f32_patterns[0]));
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t bits = test_copy_f32_patterns[(i + salt) % n_patterns];
+        memcpy(bytes + (uint64_t)i * sizeof(bits), &bits, sizeof(bits));
+    }
+}
+#endif
 
 static uint16_t test_float_to_f16(float f) {
     union {
@@ -194,7 +265,8 @@ static float test_f16_to_f32(uint16_t h) {
 
 static void test_fill_q8_0_weights(uint8_t *weights,
                                    uint32_t in_dim,
-                                   uint32_t out_dim) {
+                                   uint32_t out_dim,
+                                   uint32_t seed) {
     const uint32_t blocks = in_dim / 32u;
     const uint64_t row_bytes = (uint64_t)blocks * 34u;
     for (uint32_t o = 0; o < out_dim; o++) {
@@ -204,7 +276,8 @@ static void test_fill_q8_0_weights(uint8_t *weights,
             float amax = 0.0f;
             for (uint32_t i = 0; i < 32; i++) {
                 const uint32_t k = b * 32u + i;
-                const int v = (int)((o * 17u + k * 23u + (o ^ k) * 3u) % 67u) - 33;
+                const int v = (int)((o * 17u + k * 23u + (o ^ k) * 3u +
+                                     seed * 29u + ((o + seed) ^ k) * 5u) % 67u) - 33;
                 vals[i] = (float)v / 96.0f;
                 float av = fabsf(vals[i]);
                 if (av > amax) amax = av;
@@ -408,7 +481,7 @@ static void test_metal_q8_0_prefill_matmul(void) {
 
     uint8_t *weights = weights_raw;
     memset(weights, 0, (size_t)weight_alloc);
-    test_fill_q8_0_weights(weights, in_dim, out_dim);
+    test_fill_q8_0_weights(weights, in_dim, out_dim, 0);
 
     ds4_gpu_tensor *x = ds4_gpu_tensor_alloc(x_bytes);
     ds4_gpu_tensor *out = ds4_gpu_tensor_alloc(out_bytes);
@@ -486,877 +559,3986 @@ static void test_metal_q8_0_prefill_matmul(void) {
     free(weights_raw);
 }
 
-#ifdef __APPLE__
-static void test_metal_q8_0_decode_batch_exact_case(
-        uint32_t in_dim,
-        uint32_t out_dim,
-        uint32_t max_lanes,
-        uint32_t modes) {
-    const uint64_t weight_offset = 64;
-    const uint64_t x_prefix = 11u * sizeof(float);
-    const uint64_t x_suffix = 13u * sizeof(float);
-    const uint64_t out_prefix = 7u * sizeof(float);
-    const uint64_t out_suffix = 17u * sizeof(float);
-    const float guard = -9876.5f;
-    const uint64_t row_bytes = (uint64_t)(in_dim / 32u) * 34u;
-    const uint64_t weight_bytes = (uint64_t)out_dim * row_bytes;
-    const uint64_t weight_alloc = test_round_up_u64(
-        weight_offset + weight_bytes + 64u, (uint64_t)getpagesize());
-    const uint64_t x_bytes = (uint64_t)max_lanes * in_dim * sizeof(float);
-    const uint64_t out_bytes = (uint64_t)max_lanes * out_dim * sizeof(float);
-    const uint64_t x_alloc = x_prefix + x_bytes + x_suffix;
-    const uint64_t out_alloc = out_prefix + out_bytes + out_suffix;
+static void test_metal_pack_slot_rows_f32(void) {
+    const uint32_t n_rows = 3;
+    const uint32_t width = 5;
+    const uint32_t n_slots = 4;
+    const uint32_t slot_cap = 6;
+    const uint64_t slot_count = (uint64_t)n_slots * slot_cap * width;
+    const uint64_t out_count = (uint64_t)n_rows * n_slots * width;
+    const uint64_t slot_bytes = slot_count * sizeof(float);
+    const uint64_t out_bytes = out_count * sizeof(float);
 
-    void *weights_raw = NULL;
-    TEST_ASSERT(posix_memalign(&weights_raw, (size_t)getpagesize(), (size_t)weight_alloc) == 0);
-    if (!weights_raw) return;
-    memset(weights_raw, 0xa5, (size_t)weight_alloc);
-    test_fill_q8_0_weights((uint8_t *)weights_raw + weight_offset, in_dim, out_dim);
+    ds4_gpu_tensor *slots = ds4_gpu_tensor_alloc(slot_bytes);
+    ds4_gpu_tensor *out = ds4_gpu_tensor_alloc(out_bytes);
+    TEST_ASSERT(slots != NULL);
+    TEST_ASSERT(out != NULL);
+    if (!slots || !out) {
+        ds4_gpu_tensor_free(slots);
+        ds4_gpu_tensor_free(out);
+        return;
+    }
 
-    ds4_gpu_tensor *x_base = ds4_gpu_tensor_alloc(x_alloc);
-    ds4_gpu_tensor *batch_out_base = ds4_gpu_tensor_alloc(out_alloc);
-    ds4_gpu_tensor *x = x_base ? ds4_gpu_tensor_view(x_base, x_prefix, x_bytes) : NULL;
-    ds4_gpu_tensor *batch_out = batch_out_base ?
-        ds4_gpu_tensor_view(batch_out_base, out_prefix, out_bytes) : NULL;
-    ds4_gpu_tensor *solo_out = ds4_gpu_tensor_alloc((uint64_t)out_dim * sizeof(float));
-    float *x_host = malloc((size_t)x_bytes);
-    float *batch_host = malloc((size_t)out_bytes);
-    float *solo_host = malloc((size_t)out_bytes);
-    float *guard_host = malloc((size_t)(x_alloc > out_alloc ? x_alloc : out_alloc));
-    TEST_ASSERT(x_base && batch_out_base && x && batch_out && solo_out &&
-                x_host && batch_host && solo_host && guard_host);
-    if (!x_base || !batch_out_base || !x || !batch_out || !solo_out ||
-        !x_host || !batch_host || !solo_host || !guard_host) goto done;
+    float *slot_host = malloc((size_t)slot_bytes);
+    float *out_host = malloc((size_t)out_bytes);
+    TEST_ASSERT(slot_host != NULL);
+    TEST_ASSERT(out_host != NULL);
+    if (!slot_host || !out_host) {
+        free(slot_host);
+        free(out_host);
+        ds4_gpu_tensor_free(slots);
+        ds4_gpu_tensor_free(out);
+        return;
+    }
 
-    TEST_ASSERT(ds4_gpu_set_model_map(weights_raw, weight_alloc) != 0);
-    ds4_gpu_set_quality(false);
-    TEST_ASSERT(ds4_gpu_tensor_fill_f32(x_base, guard, x_alloc / sizeof(float)) != 0);
-    for (uint32_t B = 2; B <= max_lanes; B++) {
-        for (uint32_t mode = 0; mode < modes; mode++) {
-            for (uint32_t lane = 0; lane < B; lane++) {
-                /* mode 0 shuffles distinct activation rows; mode 1 duplicates
-                 * every row to make lane aliasing/cross-talk deterministic. */
-                const uint32_t source = mode ? 3u : (lane * 5u + B) % max_lanes;
-                for (uint32_t i = 0; i < in_dim; i++) {
-                    const int v = (int)((source * 29u + i * 11u + (source ^ i) * 7u) % 89u) - 44;
-                    x_host[(uint64_t)lane * in_dim + i] = (float)v / 96.0f;
-                }
+    for (uint32_t slot = 0; slot < n_slots; slot++) {
+        for (uint32_t row = 0; row < slot_cap; row++) {
+            for (uint32_t col = 0; col < width; col++) {
+                slot_host[((uint64_t)slot * slot_cap + row) * width + col] =
+                    (float)(slot * 1000u + row * 100u + col);
             }
-            TEST_ASSERT(ds4_gpu_tensor_fill_f32(
-                            x_base, guard, x_alloc / sizeof(float)) != 0);
-            TEST_ASSERT(ds4_gpu_tensor_write(x, 0, x_host,
-                                               (uint64_t)B * in_dim * sizeof(float)) != 0);
-            TEST_ASSERT(ds4_gpu_tensor_fill_f32(
-                            batch_out_base, guard, out_alloc / sizeof(float)) != 0);
+        }
+    }
+    for (uint64_t i = 0; i < out_count; i++) out_host[i] = -1.0f;
 
-            /* Production decode owns a command batch across many primitives.
-             * Exercise that lifetime instead of only the standalone path. */
-            const int began = ds4_gpu_begin_commands();
-            TEST_ASSERT(began != 0);
-            if (began) {
-                TEST_ASSERT(ds4_gpu_matmul_q8_0_decode_batch_tensor(
-                                batch_out, weights_raw, weight_alloc, weight_offset,
-                                in_dim, out_dim, x, B) != 0);
-                TEST_ASSERT(ds4_gpu_end_commands() != 0);
-            }
-            TEST_ASSERT(ds4_gpu_tensor_read(batch_out, 0, batch_host,
-                                             (uint64_t)B * out_dim * sizeof(float)) != 0);
+    TEST_ASSERT(ds4_gpu_tensor_write(slots, 0, slot_host, slot_bytes) != 0);
+    TEST_ASSERT(ds4_gpu_tensor_write(out, 0, out_host, out_bytes) != 0);
+    TEST_ASSERT(ds4_gpu_pack_slot_rows_f32_tensor(out,
+                                                  slots,
+                                                  n_rows,
+                                                  width,
+                                                  n_slots,
+                                                  slot_cap) != 0);
+    TEST_ASSERT(ds4_gpu_tensor_read(out, 0, out_host, out_bytes) != 0);
 
-            for (uint32_t lane = 0; lane < B; lane++) {
-                ds4_gpu_tensor *x_lane = ds4_gpu_tensor_view(
-                    x, (uint64_t)lane * in_dim * sizeof(float),
-                    (uint64_t)in_dim * sizeof(float));
-                TEST_ASSERT(x_lane != NULL);
-                if (!x_lane) continue;
-                TEST_ASSERT(ds4_gpu_matmul_q8_0_tensor(
-                                solo_out, weights_raw, weight_alloc, weight_offset,
-                                in_dim, out_dim, x_lane, 1) != 0);
-                TEST_ASSERT(ds4_gpu_tensor_read(
-                                solo_out, 0, solo_host + (uint64_t)lane * out_dim,
-                                (uint64_t)out_dim * sizeof(float)) != 0);
-                ds4_gpu_tensor_free(x_lane);
-            }
-            if (memcmp(batch_host, solo_host,
-                       (size_t)((uint64_t)B * out_dim * sizeof(float))) != 0) {
-                uint64_t at = 0;
-                const uint64_t n = (uint64_t)B * out_dim;
-                while (at < n && memcmp(&batch_host[at], &solo_host[at], sizeof(float)) == 0) at++;
-                fprintf(stderr,
-                        "ds4-test: exact Q8 decode batch mismatch B=%u mode=%u elem=%llu\n",
-                        B, mode, (unsigned long long)at);
-                TEST_ASSERT(false);
-            }
-
-            TEST_ASSERT(ds4_gpu_tensor_read(batch_out_base, 0, guard_host, out_alloc) != 0);
-            for (uint64_t i = 0; i < out_prefix / sizeof(float); i++) {
-                TEST_ASSERT(memcmp(&guard_host[i], &guard, sizeof(float)) == 0);
-            }
-            const uint64_t out_used =
-                (out_prefix + (uint64_t)B * out_dim * sizeof(float)) / sizeof(float);
-            for (uint64_t i = out_used; i < out_alloc / sizeof(float); i++) {
-                TEST_ASSERT(memcmp(&guard_host[i], &guard, sizeof(float)) == 0);
-            }
-            TEST_ASSERT(ds4_gpu_tensor_read(x_base, 0, guard_host, x_alloc) != 0);
-            for (uint64_t i = 0; i < x_prefix / sizeof(float); i++) {
-                TEST_ASSERT(memcmp(&guard_host[i], &guard, sizeof(float)) == 0);
-            }
-            const uint64_t x_after = (x_prefix + x_bytes) / sizeof(float);
-            for (uint64_t i = x_after; i < x_alloc / sizeof(float); i++) {
-                TEST_ASSERT(memcmp(&guard_host[i], &guard, sizeof(float)) == 0);
+    for (uint32_t row = 0; row < n_rows; row++) {
+        for (uint32_t slot = 0; slot < n_slots; slot++) {
+            for (uint32_t col = 0; col < width; col++) {
+                const float ref =
+                    slot_host[((uint64_t)slot * slot_cap + row) * width + col];
+                const float got =
+                    out_host[((uint64_t)row * n_slots + slot) * width + col];
+                TEST_ASSERT(got == ref);
             }
         }
     }
 
-done:
+    free(slot_host);
+    free(out_host);
+    ds4_gpu_tensor_free(slots);
+    ds4_gpu_tensor_free(out);
+}
+
+static void test_metal_store_raw_kv_batch_wrap(void) {
+    const uint32_t raw_cap = 5;
+    const uint32_t head_dim = 3;
+    const uint32_t n_tokens = 4;
+    const uint32_t pos0 = 3;
+    const uint64_t kv_count = (uint64_t)n_tokens * head_dim;
+    const uint64_t raw_count = (uint64_t)raw_cap * head_dim;
+    const uint64_t kv_bytes = kv_count * sizeof(float);
+    const uint64_t raw_bytes = raw_count * sizeof(float);
+
+    ds4_gpu_tensor *kv = ds4_gpu_tensor_alloc(kv_bytes);
+    ds4_gpu_tensor *raw = ds4_gpu_tensor_alloc(raw_bytes);
+    TEST_ASSERT(kv != NULL);
+    TEST_ASSERT(raw != NULL);
+    if (!kv || !raw) {
+        ds4_gpu_tensor_free(kv);
+        ds4_gpu_tensor_free(raw);
+        return;
+    }
+
+    float kv_host[12];
+    float raw_host[15];
+    for (uint32_t t = 0; t < n_tokens; t++) {
+        for (uint32_t d = 0; d < head_dim; d++) {
+            kv_host[(uint64_t)t * head_dim + d] = (float)(100u * t + d);
+        }
+    }
+    for (uint64_t i = 0; i < raw_count; i++) raw_host[i] = -1.0f;
+
+    TEST_ASSERT(ds4_gpu_tensor_write(kv, 0, kv_host, kv_bytes) != 0);
+    TEST_ASSERT(ds4_gpu_tensor_write(raw, 0, raw_host, raw_bytes) != 0);
+    TEST_ASSERT(ds4_gpu_store_raw_kv_batch_tensor(raw,
+                                                  kv,
+                                                  raw_cap,
+                                                  pos0,
+                                                  n_tokens,
+                                                  head_dim) != 0);
+    TEST_ASSERT(ds4_gpu_tensor_read(raw, 0, raw_host, raw_bytes) != 0);
+
+    for (uint32_t t = 0; t < n_tokens; t++) {
+        const uint32_t row = (pos0 + t) % raw_cap;
+        for (uint32_t d = 0; d < head_dim; d++) {
+            const float ref = kv_host[(uint64_t)t * head_dim + d];
+            const float got = raw_host[(uint64_t)row * head_dim + d];
+            TEST_ASSERT(got == ref);
+        }
+    }
+    for (uint32_t d = 0; d < head_dim; d++) {
+        TEST_ASSERT(raw_host[(uint64_t)2u * head_dim + d] == -1.0f);
+    }
+
+    ds4_gpu_tensor_free(kv);
+    ds4_gpu_tensor_free(raw);
+}
+
+static void test_dspark_cache_window_crop(void) {
+    TEST_ASSERT(ds4_test_dspark_cache_window_crop());
+}
+
+static void test_metal_q8_0_decode_pair_exact_case(
+        uint32_t out0_dim,
+        uint32_t out1_dim,
+        uint32_t seed0,
+        uint32_t seed1) {
+    /* Exercise the Q-A/KV contract with unequal, odd output extents and
+     * independently page-aligned model ranges. The paired kernel must be
+     * bit-identical to two standalone decode matvec dispatches. */
+    const uint32_t in_dim = 4096;
+    const uint64_t page = (uint64_t)getpagesize();
+    const uint64_t row_bytes = (uint64_t)(in_dim / 32u) * 34u;
+    const uint64_t weight0_bytes = (uint64_t)out0_dim * row_bytes;
+    const uint64_t weight1_bytes = (uint64_t)out1_dim * row_bytes;
+    const uint64_t weight1_offset = test_round_up_u64(weight0_bytes, page);
+    const uint64_t weight_alloc =
+        test_round_up_u64(weight1_offset + weight1_bytes, page);
+
+    void *weights_raw = NULL;
+    TEST_ASSERT(posix_memalign(&weights_raw, (size_t)page, (size_t)weight_alloc) == 0);
+    if (!weights_raw) return;
+    memset(weights_raw, 0, (size_t)weight_alloc);
+    test_fill_q8_0_weights((uint8_t *)weights_raw, in_dim, out0_dim, seed0);
+    test_fill_q8_0_weights((uint8_t *)weights_raw + weight1_offset,
+                           in_dim, out1_dim, seed1);
+
+    const uint64_t x_bytes = (uint64_t)in_dim * sizeof(float);
+    const uint64_t out0_bytes = (uint64_t)out0_dim * sizeof(float);
+    const uint64_t out1_bytes = (uint64_t)out1_dim * sizeof(float);
+    ds4_gpu_tensor *x = ds4_gpu_tensor_alloc(x_bytes);
+    ds4_gpu_tensor *ref0 = ds4_gpu_tensor_alloc(out0_bytes);
+    ds4_gpu_tensor *ref1 = ds4_gpu_tensor_alloc(out1_bytes);
+    ds4_gpu_tensor *pair0 = ds4_gpu_tensor_alloc(out0_bytes);
+    ds4_gpu_tensor *pair1 = ds4_gpu_tensor_alloc(out1_bytes);
+    TEST_ASSERT(x != NULL);
+    TEST_ASSERT(ref0 != NULL);
+    TEST_ASSERT(ref1 != NULL);
+    TEST_ASSERT(pair0 != NULL);
+    TEST_ASSERT(pair1 != NULL);
+    if (!x || !ref0 || !ref1 || !pair0 || !pair1) {
+        ds4_gpu_tensor_free(x);
+        ds4_gpu_tensor_free(ref0);
+        ds4_gpu_tensor_free(ref1);
+        ds4_gpu_tensor_free(pair0);
+        ds4_gpu_tensor_free(pair1);
+        free(weights_raw);
+        return;
+    }
+
+    float *x_host = malloc((size_t)x_bytes);
+    float *ref0_host = malloc((size_t)out0_bytes);
+    float *ref1_host = malloc((size_t)out1_bytes);
+    float *pair0_host = malloc((size_t)out0_bytes);
+    float *pair1_host = malloc((size_t)out1_bytes);
+    TEST_ASSERT(x_host != NULL);
+    TEST_ASSERT(ref0_host != NULL);
+    TEST_ASSERT(ref1_host != NULL);
+    TEST_ASSERT(pair0_host != NULL);
+    TEST_ASSERT(pair1_host != NULL);
+    if (!x_host || !ref0_host || !ref1_host || !pair0_host || !pair1_host) {
+        free(x_host);
+        free(ref0_host);
+        free(ref1_host);
+        free(pair0_host);
+        free(pair1_host);
+        ds4_gpu_tensor_free(x);
+        ds4_gpu_tensor_free(ref0);
+        ds4_gpu_tensor_free(ref1);
+        ds4_gpu_tensor_free(pair0);
+        ds4_gpu_tensor_free(pair1);
+        free(weights_raw);
+        return;
+    }
+
+    for (uint32_t i = 0; i < in_dim; i++) {
+        const int v = (int)((i * 29u + (i ^ (i >> 3u)) * 7u) % 127u) - 63;
+        x_host[i] = (float)v / 72.0f;
+    }
+
+    TEST_ASSERT(ds4_gpu_tensor_write(x, 0, x_host, x_bytes) != 0);
+    TEST_ASSERT(ds4_gpu_set_model_map(weights_raw, weight_alloc) != 0);
+    ds4_gpu_set_quality(false);
+    TEST_ASSERT(ds4_gpu_matmul_q8_0_tensor(ref0, weights_raw, weight_alloc, 0,
+                                           in_dim, out0_dim, x, 1) != 0);
+    TEST_ASSERT(ds4_gpu_matmul_q8_0_tensor(ref1, weights_raw, weight_alloc,
+                                           weight1_offset,
+                                           in_dim, out1_dim, x, 1) != 0);
+    TEST_ASSERT(ds4_gpu_matmul_q8_0_pair_tensor(pair0, pair1,
+                                                weights_raw, weight_alloc,
+                                                0, weight1_offset,
+                                                in_dim, out0_dim, out1_dim,
+                                                x, 1) != 0);
+    TEST_ASSERT(ds4_gpu_tensor_read(ref0, 0, ref0_host, out0_bytes) != 0);
+    TEST_ASSERT(ds4_gpu_tensor_read(ref1, 0, ref1_host, out1_bytes) != 0);
+    TEST_ASSERT(ds4_gpu_tensor_read(pair0, 0, pair0_host, out0_bytes) != 0);
+    TEST_ASSERT(ds4_gpu_tensor_read(pair1, 0, pair1_host, out1_bytes) != 0);
+
+    uint32_t mismatch0 = 0;
+    uint32_t mismatch1 = 0;
+    float max_abs0 = 0.0f;
+    float max_abs1 = 0.0f;
+    for (uint32_t i = 0; i < out0_dim; i++) {
+        if (memcmp(&ref0_host[i], &pair0_host[i], sizeof(float)) != 0) mismatch0++;
+        const float err = fabsf(ref0_host[i] - pair0_host[i]);
+        if (err > max_abs0) max_abs0 = err;
+    }
+    for (uint32_t i = 0; i < out1_dim; i++) {
+        if (memcmp(&ref1_host[i], &pair1_host[i], sizeof(float)) != 0) mismatch1++;
+        const float err = fabsf(ref1_host[i] - pair1_host[i]);
+        if (err > max_abs1) max_abs1 = err;
+    }
+    if (mismatch0 != 0 || mismatch1 != 0) {
+        fprintf(stderr,
+                "ds4-test: paired Q8_0 exactness mismatches=%u/%u max_abs=%g, %u/%u max_abs=%g\n",
+                mismatch0, out0_dim, max_abs0,
+                mismatch1, out1_dim, max_abs1);
+    }
+    TEST_ASSERT(mismatch0 == 0);
+    TEST_ASSERT(mismatch1 == 0);
+
     free(x_host);
-    free(batch_host);
-    free(solo_host);
-    free(guard_host);
+    free(ref0_host);
+    free(ref1_host);
+    free(pair0_host);
+    free(pair1_host);
     ds4_gpu_tensor_free(x);
-    ds4_gpu_tensor_free(batch_out);
-    ds4_gpu_tensor_free(solo_out);
-    ds4_gpu_tensor_free(x_base);
-    ds4_gpu_tensor_free(batch_out_base);
+    ds4_gpu_tensor_free(ref0);
+    ds4_gpu_tensor_free(ref1);
+    ds4_gpu_tensor_free(pair0);
+    ds4_gpu_tensor_free(pair1);
     free(weights_raw);
 }
 
-static void test_metal_q8_0_decode_batch_exact(void) {
-    /* More than one full nsg=4 block-stride proves repeated accumulation and
-     * keeps the odd NR0 tail plus every supported lane count covered. */
-    test_metal_q8_0_decode_batch_exact_case(2048, 67, 8, 2);
-
-    /* The vocabulary-sized route selects nsg=8.  Keep this case narrow: the
-     * branch/reduction shape matters here, not another full lane sweep. */
-    test_metal_q8_0_decode_batch_exact_case(32, 65537, 2, 1);
+static void test_metal_q8_0_decode_pair_exact(void) {
+    /* Cover both possible one-bank tail directions. Distinct seeds ensure a
+     * mistaken A-for-B weight binding cannot compare equal by construction. */
+    test_metal_q8_0_decode_pair_exact_case(77, 19, 11, 97);
+    test_metal_q8_0_decode_pair_exact_case(19, 77, 23, 131);
 }
+
+#if defined(__APPLE__)
+static void test_metal_f16_compressor_pair_state_store_exact_case(
+        uint32_t width,
+        uint32_t ratio,
+        uint32_t pos,
+        uint32_t ape_type,
+        uint32_t seed,
+        bool test_decode_pack) {
+    const uint32_t in_dim = 4096u;
+    const uint32_t coff = ratio == 4u ? 2u : 1u;
+    const uint32_t head_dim = width / coff;
+    const uint32_t state_rows = coff * ratio;
+    const bool emit = ((pos + 1u) % ratio) == 0u;
+    TEST_ASSERT(!test_decode_pack ||
+                (ratio == 4u && emit &&
+                 (head_dim == 128u || head_dim == 512u)));
+    const uint64_t page = (uint64_t)getpagesize();
+    const uint64_t weight_bytes =
+        (uint64_t)width * in_dim * sizeof(uint16_t);
+    const uint64_t score_weight_offset =
+        test_round_up_u64(weight_bytes, page);
+    const uint64_t ape_offset = test_round_up_u64(
+        score_weight_offset + weight_bytes, page);
+    const uint64_t ape_elem_bytes = ape_type == 1u ? 2u : 4u;
+    const uint64_t ape_bytes = (uint64_t)ratio * width * ape_elem_bytes;
+    const uint64_t norm_offset =
+        test_round_up_u64(ape_offset + ape_bytes, page);
+    const uint64_t model_bytes = test_round_up_u64(
+        norm_offset + (uint64_t)head_dim * sizeof(float), page);
+    const uint64_t x_bytes = (uint64_t)in_dim * sizeof(float);
+    const uint64_t out_bytes = (uint64_t)width * sizeof(float);
+    const uint64_t state_count = (uint64_t)state_rows * width;
+    const uint64_t state_bytes = state_count * sizeof(float);
+    const uint64_t comp_bytes = (uint64_t)head_dim * sizeof(float);
+
+    void *model_raw = NULL;
+    TEST_ASSERT(posix_memalign(&model_raw, (size_t)page,
+                               (size_t)model_bytes) == 0);
+    ds4_gpu_tensor *x = ds4_gpu_tensor_alloc(x_bytes);
+    ds4_gpu_tensor *ref_kv = ds4_gpu_tensor_alloc(out_bytes);
+    ds4_gpu_tensor *ref_score = ds4_gpu_tensor_alloc(out_bytes);
+    ds4_gpu_tensor *fused_kv = ds4_gpu_tensor_alloc(out_bytes);
+    ds4_gpu_tensor *fused_score = ds4_gpu_tensor_alloc(out_bytes);
+    ds4_gpu_tensor *ref_state_kv = ds4_gpu_tensor_alloc(state_bytes);
+    ds4_gpu_tensor *ref_state_score = ds4_gpu_tensor_alloc(state_bytes);
+    ds4_gpu_tensor *fused_state_kv = ds4_gpu_tensor_alloc(state_bytes);
+    ds4_gpu_tensor *fused_state_score = ds4_gpu_tensor_alloc(state_bytes);
+    ds4_gpu_tensor *ref_comp = ds4_gpu_tensor_alloc(comp_bytes);
+    ds4_gpu_tensor *fused_comp = ds4_gpu_tensor_alloc(comp_bytes);
+
+    float *x_host = malloc((size_t)x_bytes);
+    float *ref_kv_host = malloc((size_t)out_bytes);
+    float *ref_score_host = malloc((size_t)out_bytes);
+    float *fused_kv_host = malloc((size_t)out_bytes);
+    float *fused_score_host = malloc((size_t)out_bytes);
+    float *ref_state_kv_host = malloc((size_t)state_bytes);
+    float *ref_state_score_host = malloc((size_t)state_bytes);
+    float *fused_state_kv_host = malloc((size_t)state_bytes);
+    float *fused_state_score_host = malloc((size_t)state_bytes);
+    float *ref_comp_host = malloc((size_t)comp_bytes);
+    float *fused_comp_host = malloc((size_t)comp_bytes);
+
+    TEST_ASSERT(model_raw != NULL);
+    TEST_ASSERT(x != NULL);
+    TEST_ASSERT(ref_kv != NULL);
+    TEST_ASSERT(ref_score != NULL);
+    TEST_ASSERT(fused_kv != NULL);
+    TEST_ASSERT(fused_score != NULL);
+    TEST_ASSERT(ref_state_kv != NULL);
+    TEST_ASSERT(ref_state_score != NULL);
+    TEST_ASSERT(fused_state_kv != NULL);
+    TEST_ASSERT(fused_state_score != NULL);
+    TEST_ASSERT(ref_comp != NULL);
+    TEST_ASSERT(fused_comp != NULL);
+    TEST_ASSERT(x_host != NULL);
+    TEST_ASSERT(ref_kv_host != NULL);
+    TEST_ASSERT(ref_score_host != NULL);
+    TEST_ASSERT(fused_kv_host != NULL);
+    TEST_ASSERT(fused_score_host != NULL);
+    TEST_ASSERT(ref_state_kv_host != NULL);
+    TEST_ASSERT(ref_state_score_host != NULL);
+    TEST_ASSERT(fused_state_kv_host != NULL);
+    TEST_ASSERT(fused_state_score_host != NULL);
+    TEST_ASSERT(ref_comp_host != NULL);
+    TEST_ASSERT(fused_comp_host != NULL);
+
+    const bool allocated = model_raw && x && ref_kv && ref_score && fused_kv &&
+        fused_score && ref_state_kv && ref_state_score && fused_state_kv &&
+        fused_state_score && ref_comp && fused_comp && x_host && ref_kv_host &&
+        ref_score_host && fused_kv_host && fused_score_host &&
+        ref_state_kv_host && ref_state_score_host && fused_state_kv_host &&
+        fused_state_score_host && ref_comp_host && fused_comp_host;
+
+    const char *pair_disable_env =
+        "DS4_METAL_DISABLE_COMPRESSOR_PAIR_PROJ";
+    const char *store_disable_env =
+        "DS4_METAL_DISABLE_COMPRESSOR_STORE_ONE";
+    const char *decode_pack_disable_env =
+        "DS4_METAL_DISABLE_PRE_M5_COMPRESSOR_RATIO4_DECODE_PACK_FUSION";
+    const char *exact_reduction_disable_env =
+        "DS4_METAL_DISABLE_PRE_M5_COMPRESSOR_EXACT_REDUCTION_FUSION";
+    const char *exact_reduction_poison_env =
+        "DS4_METAL_TEST_POISON_COMPRESSOR_EXACT_REDUCTION_SCRATCH";
+    char *saved_pair_disable = test_save_env(pair_disable_env);
+    char *saved_store_disable = test_save_env(store_disable_env);
+    char *saved_decode_pack_disable =
+        test_save_env(decode_pack_disable_env);
+    char *saved_exact_reduction_disable =
+        test_save_env(exact_reduction_disable_env);
+    char *saved_exact_reduction_poison =
+        test_save_env(exact_reduction_poison_env);
+
+    test_float_compare_stats kv_stats = {0};
+    test_float_compare_stats score_stats = {0};
+    test_float_compare_stats state_kv_stats = {0};
+    test_float_compare_stats state_score_stats = {0};
+    test_float_compare_stats comp_stats = {0};
+
+    if (allocated) {
+        memset(model_raw, 0, (size_t)model_bytes);
+        uint16_t *kv_weights = model_raw;
+        uint16_t *score_weights =
+            (uint16_t *)((uint8_t *)model_raw + score_weight_offset);
+        for (uint32_t o = 0; o < width; o++) {
+            for (uint32_t i = 0; i < in_dim; i++) {
+                const int kv_value =
+                    (int)((o * 17u + i * 23u + (o ^ i) * 3u +
+                           seed * 29u) % 67u) - 33;
+                const int score_value =
+                    (int)((o * 31u + i * 11u + (o ^ (i >> 2u)) * 5u +
+                           seed * 19u) % 71u) - 35;
+                const uint64_t wi = (uint64_t)o * in_dim + i;
+                kv_weights[wi] = test_float_to_f16(
+                    (float)kv_value / 96.0f);
+                score_weights[wi] = test_float_to_f16(
+                    (float)score_value / 104.0f);
+            }
+        }
+
+        if (ape_type == 1u) {
+            uint16_t *ape =
+                (uint16_t *)((uint8_t *)model_raw + ape_offset);
+            for (uint64_t i = 0; i < (uint64_t)ratio * width; i++) {
+                const int value =
+                    (int)((i * 13u + (i ^ (i >> 3u)) * 7u +
+                           seed * 17u) % 61u) - 30;
+                ape[i] = test_float_to_f16((float)value / 80.0f);
+            }
+        } else {
+            float *ape = (float *)((uint8_t *)model_raw + ape_offset);
+            for (uint64_t i = 0; i < (uint64_t)ratio * width; i++) {
+                const int value =
+                    (int)((i * 13u + (i ^ (i >> 3u)) * 7u +
+                           seed * 17u) % 61u) - 30;
+                ape[i] = (float)value / 80.0f;
+            }
+        }
+        float *norm = (float *)((uint8_t *)model_raw + norm_offset);
+        for (uint32_t i = 0; i < head_dim; i++) {
+            norm[i] = 0.75f +
+                (float)((i * 7u + seed * 3u) % 23u) / 64.0f;
+        }
+
+        for (uint32_t i = 0; i < in_dim; i++) {
+            const int value =
+                (int)((i * 29u + (i ^ (i >> 4u)) * 9u +
+                       seed * 11u) % 127u) - 63;
+            x_host[i] = (float)value / 88.0f;
+        }
+        for (uint32_t i = 0; i < width; i++) {
+            const uint32_t poison = 0x7fc00001u + (i & 0x3ffu);
+            memcpy(ref_kv_host + i, &poison, sizeof(poison));
+            memcpy(ref_score_host + i, &poison, sizeof(poison));
+            memcpy(fused_kv_host + i, &poison, sizeof(poison));
+            memcpy(fused_score_host + i, &poison, sizeof(poison));
+        }
+        for (uint64_t i = 0; i < state_count; i++) {
+            const int kv_value =
+                (int)((i * 5u + seed * 13u) % 97u) - 48;
+            const int score_value =
+                (int)((i * 7u + seed * 5u) % 101u) - 50;
+            ref_state_kv_host[i] = (float)kv_value / 64.0f;
+            fused_state_kv_host[i] = ref_state_kv_host[i];
+            ref_state_score_host[i] = (float)score_value / 72.0f;
+            fused_state_score_host[i] = ref_state_score_host[i];
+        }
+        if (test_decode_pack) {
+            static const uint32_t edge_bits[8] = {
+                0x00000000u, 0x80000000u, 0x00000001u, 0x80000001u,
+                0x3f800000u, 0xbf800000u, 0x42a00000u, 0xc2a00000u,
+            };
+            for (uint32_t col = 0; col < 4u; col++) {
+                for (uint32_t row = 0; row < 8u; row++) {
+                    const uint64_t state_col =
+                        (row >= 4u ? head_dim : 0u) + col;
+                    const uint64_t state_index =
+                        (uint64_t)row * width + state_col;
+                    const uint32_t score_bits =
+                        edge_bits[(row + col) & 7u];
+                    const uint32_t kv_bits =
+                        edge_bits[(7u - row + col) & 7u];
+                    memcpy(ref_state_score_host + state_index,
+                           &score_bits, sizeof(score_bits));
+                    memcpy(fused_state_score_host + state_index,
+                           &score_bits, sizeof(score_bits));
+                    memcpy(ref_state_kv_host + state_index,
+                           &kv_bits, sizeof(kv_bits));
+                    memcpy(fused_state_kv_host + state_index,
+                           &kv_bits, sizeof(kv_bits));
+                }
+            }
+        }
+        for (uint32_t i = 0; i < head_dim; i++) {
+            const uint32_t poison = 0x7fc01001u + (i & 0x3ffu);
+            memcpy(ref_comp_host + i, &poison, sizeof(poison));
+            memcpy(fused_comp_host + i, &poison, sizeof(poison));
+        }
+
+        TEST_ASSERT(ds4_gpu_tensor_write(x, 0, x_host, x_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(
+                        ref_kv, 0, ref_kv_host, out_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(
+                        ref_score, 0, ref_score_host, out_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(
+                        fused_kv, 0, fused_kv_host, out_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(
+                        fused_score, 0, fused_score_host, out_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(
+                        ref_state_kv, 0, ref_state_kv_host, state_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(
+                        ref_state_score, 0, ref_state_score_host,
+                        state_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(
+                        fused_state_kv, 0, fused_state_kv_host,
+                        state_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(
+                        fused_state_score, 0, fused_state_score_host,
+                        state_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(
+                        ref_comp, 0, ref_comp_host, comp_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(
+                        fused_comp, 0, fused_comp_host, comp_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_set_model_map(model_raw, model_bytes) != 0);
+        ds4_gpu_set_quality(false);
+
+        TEST_ASSERT(unsetenv(pair_disable_env) == 0);
+        TEST_ASSERT(unsetenv(store_disable_env) == 0);
+        TEST_ASSERT(setenv(exact_reduction_disable_env, "1", 1) == 0);
+        TEST_ASSERT(unsetenv(exact_reduction_poison_env) == 0);
+        if (test_decode_pack) {
+            TEST_ASSERT(setenv(decode_pack_disable_env, "1", 1) == 0);
+        }
+
+        TEST_ASSERT(ds4_gpu_matmul_f16_pair_tensor(
+                        ref_kv, ref_score, model_raw, model_bytes,
+                        0, score_weight_offset, in_dim, width, x, 1) != 0);
+        TEST_ASSERT(ds4_gpu_compressor_update_tensor(
+                        ref_kv, ref_score, ref_state_kv, ref_state_score,
+                        ref_comp, model_raw, model_bytes, ape_offset, ape_type,
+                        norm_offset, 0, head_dim, ratio, pos, 0, 0, 0,
+                        10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f,
+                        1.0e-6f, false, test_decode_pack, false) != 0);
+
+        TEST_ASSERT(ds4_gpu_matmul_f16_pair_compressor_store_tensor(
+                        fused_kv, fused_score,
+                        fused_state_kv, fused_state_score,
+                        model_raw, model_bytes, 0, score_weight_offset,
+                        ape_offset, ape_type, in_dim, width, x,
+                        ratio, pos) == 1);
+        if (test_decode_pack) {
+            TEST_ASSERT(unsetenv(decode_pack_disable_env) == 0);
+            TEST_ASSERT(unsetenv(exact_reduction_disable_env) == 0);
+            TEST_ASSERT(setenv(exact_reduction_poison_env, "1", 1) == 0);
+        }
+        TEST_ASSERT(ds4_gpu_compressor_update_tensor(
+                        fused_kv, fused_score,
+                        fused_state_kv, fused_state_score,
+                        fused_comp, model_raw, model_bytes,
+                        ape_offset, ape_type, norm_offset, 0,
+                        head_dim, ratio, pos, 0, 0, 0,
+                        10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f,
+                        1.0e-6f, true, test_decode_pack, false) != 0);
+
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        ref_kv, 0, ref_kv_host, out_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        ref_score, 0, ref_score_host, out_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        fused_kv, 0, fused_kv_host, out_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        fused_score, 0, fused_score_host, out_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        ref_state_kv, 0, ref_state_kv_host, state_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        ref_state_score, 0, ref_state_score_host,
+                        state_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        fused_state_kv, 0, fused_state_kv_host,
+                        state_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        fused_state_score, 0, fused_state_score_host,
+                        state_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        ref_comp, 0, ref_comp_host, comp_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        fused_comp, 0, fused_comp_host, comp_bytes) != 0);
+
+        kv_stats = test_compare_float_bits(
+            ref_kv_host, fused_kv_host, width);
+        score_stats = test_compare_float_bits(
+            ref_score_host, fused_score_host, width);
+        state_kv_stats = test_compare_float_bits(
+            ref_state_kv_host, fused_state_kv_host, (size_t)state_count);
+        state_score_stats = test_compare_float_bits(
+            ref_state_score_host, fused_state_score_host,
+            (size_t)state_count);
+        comp_stats = test_compare_float_bits(
+            ref_comp_host, fused_comp_host, head_dim);
+    }
+
+    test_restore_env(pair_disable_env, saved_pair_disable);
+    test_restore_env(store_disable_env, saved_store_disable);
+    test_restore_env(decode_pack_disable_env, saved_decode_pack_disable);
+    test_restore_env(exact_reduction_disable_env,
+                     saved_exact_reduction_disable);
+    test_restore_env(
+        exact_reduction_poison_env, saved_exact_reduction_poison);
+
+    fprintf(stderr,
+            "ds4-test: compressor pair state-store exact width=%u ratio=%u "
+            "pos=%u emit=%u ape=%s decode_pack=%u exact_reduce=%u "
+            "proj=%zu/%zu state=%zu/%zu "
+            "comp=%zu max_ulp=%u/%u/%u/%u/%u\n",
+            width, ratio, pos, emit ? 1u : 0u,
+            ape_type == 1u ? "f16" : "f32",
+            test_decode_pack ? 1u : 0u,
+            test_decode_pack ? 1u : 0u,
+            kv_stats.mismatch_count, score_stats.mismatch_count,
+            state_kv_stats.mismatch_count,
+            state_score_stats.mismatch_count,
+            comp_stats.mismatch_count,
+            kv_stats.max_ulp, score_stats.max_ulp,
+            state_kv_stats.max_ulp, state_score_stats.max_ulp,
+            comp_stats.max_ulp);
+    TEST_ASSERT(kv_stats.mismatch_count == 0);
+    TEST_ASSERT(score_stats.mismatch_count == 0);
+    TEST_ASSERT(state_kv_stats.mismatch_count == 0);
+    TEST_ASSERT(state_score_stats.mismatch_count == 0);
+    TEST_ASSERT(comp_stats.mismatch_count == 0);
+
+    free(fused_comp_host);
+    free(ref_comp_host);
+    free(fused_state_score_host);
+    free(fused_state_kv_host);
+    free(ref_state_score_host);
+    free(ref_state_kv_host);
+    free(fused_score_host);
+    free(fused_kv_host);
+    free(ref_score_host);
+    free(ref_kv_host);
+    free(x_host);
+    ds4_gpu_tensor_free(fused_comp);
+    ds4_gpu_tensor_free(ref_comp);
+    ds4_gpu_tensor_free(fused_state_score);
+    ds4_gpu_tensor_free(fused_state_kv);
+    ds4_gpu_tensor_free(ref_state_score);
+    ds4_gpu_tensor_free(ref_state_kv);
+    ds4_gpu_tensor_free(fused_score);
+    ds4_gpu_tensor_free(fused_kv);
+    ds4_gpu_tensor_free(ref_score);
+    ds4_gpu_tensor_free(ref_kv);
+    ds4_gpu_tensor_free(x);
+    free(model_raw);
+}
+
+static void test_metal_f16_compressor_pair_state_store_exact(void) {
+    test_metal_f16_compressor_pair_state_store_exact_case(
+        256, 4, 8, 0, 17, false);
+    test_metal_f16_compressor_pair_state_store_exact_case(
+        256, 4, 11, 1, 23, true);
+    test_metal_f16_compressor_pair_state_store_exact_case(
+        1024, 4, 11, 1, 29, true);
+    test_metal_f16_compressor_pair_state_store_exact_case(
+        512, 128, 255, 1, 43, false);
+}
+
+static void test_metal_compressor_ape_add_exact_case(
+        uint32_t head_dim,
+        uint32_t ratio,
+        uint32_t pos0,
+        uint32_t n_tokens,
+        uint32_t ape_type,
+        uint32_t seed,
+        bool test_pack_fusion) {
+    const uint32_t coff = ratio == 4u ? 2u : 1u;
+    const uint32_t width = coff * head_dim;
+    const uint32_t state_rows = coff * ratio;
+    const uint32_t n_comp = n_tokens / ratio;
+    const uint64_t input_count = (uint64_t)n_tokens * width;
+    const uint64_t state_count = (uint64_t)state_rows * width;
+    const uint64_t comp_count = (uint64_t)n_comp * head_dim;
+    const uint64_t input_bytes = input_count * sizeof(float);
+    const uint64_t state_bytes = state_count * sizeof(float);
+    const uint64_t comp_bytes = comp_count * sizeof(float);
+    const uint64_t ape_elem_bytes = ape_type == 1u ? 2u : 4u;
+    const uint64_t ape_bytes = (uint64_t)width * ratio * ape_elem_bytes;
+    const uint64_t page = (uint64_t)getpagesize();
+    const uint64_t norm_offset = test_round_up_u64(ape_bytes, page);
+    const uint64_t model_bytes = test_round_up_u64(
+        norm_offset + (uint64_t)head_dim * sizeof(float), page);
+
+    ds4_gpu_tensor *kv = ds4_gpu_tensor_alloc(input_bytes);
+    ds4_gpu_tensor *sc = ds4_gpu_tensor_alloc(input_bytes);
+    ds4_gpu_tensor *ref_comp = ds4_gpu_tensor_alloc(comp_bytes);
+    ds4_gpu_tensor *fused_comp = ds4_gpu_tensor_alloc(comp_bytes);
+    ds4_gpu_tensor *ref_state_kv = ds4_gpu_tensor_alloc(state_bytes);
+    ds4_gpu_tensor *ref_state_score = ds4_gpu_tensor_alloc(state_bytes);
+    ds4_gpu_tensor *fused_state_kv = ds4_gpu_tensor_alloc(state_bytes);
+    ds4_gpu_tensor *fused_state_score = ds4_gpu_tensor_alloc(state_bytes);
+    TEST_ASSERT(kv != NULL);
+    TEST_ASSERT(sc != NULL);
+    TEST_ASSERT(ref_comp != NULL);
+    TEST_ASSERT(fused_comp != NULL);
+    TEST_ASSERT(ref_state_kv != NULL);
+    TEST_ASSERT(ref_state_score != NULL);
+    TEST_ASSERT(fused_state_kv != NULL);
+    TEST_ASSERT(fused_state_score != NULL);
+
+    float *kv_host = malloc((size_t)input_bytes);
+    float *sc_host = malloc((size_t)input_bytes);
+    float *ref_comp_host = malloc((size_t)comp_bytes);
+    float *fused_comp_host = malloc((size_t)comp_bytes);
+    float *ref_state_kv_host = malloc((size_t)state_bytes);
+    float *ref_state_score_host = malloc((size_t)state_bytes);
+    float *fused_state_kv_host = malloc((size_t)state_bytes);
+    float *fused_state_score_host = malloc((size_t)state_bytes);
+    const uint64_t poison_count = input_count > state_count ?
+        input_count : state_count;
+    float *poison_host = test_pack_fusion ?
+        malloc((size_t)(poison_count * sizeof(float))) : NULL;
+    TEST_ASSERT(kv_host != NULL);
+    TEST_ASSERT(sc_host != NULL);
+    TEST_ASSERT(ref_comp_host != NULL);
+    TEST_ASSERT(fused_comp_host != NULL);
+    TEST_ASSERT(ref_state_kv_host != NULL);
+    TEST_ASSERT(ref_state_score_host != NULL);
+    TEST_ASSERT(fused_state_kv_host != NULL);
+    TEST_ASSERT(fused_state_score_host != NULL);
+    TEST_ASSERT(!test_pack_fusion || poison_host != NULL);
+
+    void *model_raw = NULL;
+    TEST_ASSERT(posix_memalign(&model_raw, (size_t)page,
+                               (size_t)model_bytes) == 0);
+    const bool allocated = kv && sc && ref_comp && fused_comp && ref_state_kv &&
+        ref_state_score && fused_state_kv && fused_state_score && kv_host &&
+        sc_host && ref_comp_host && fused_comp_host && ref_state_kv_host &&
+        ref_state_score_host && fused_state_kv_host && fused_state_score_host &&
+        (!test_pack_fusion || poison_host) && model_raw;
+    const char *disable_env = "DS4_METAL_DISABLE_COMPRESSOR_APE_ADD";
+    const char *pack_disable_env =
+        "DS4_METAL_DISABLE_COMPRESSOR_RATIO4_PACK_FUSION";
+    char *saved_disable = test_save_env(disable_env);
+    char *saved_pack_disable = test_save_env(pack_disable_env);
+    test_float_compare_stats comp_stats = {0};
+    test_float_compare_stats state_kv_stats = {0};
+    test_float_compare_stats state_score_stats = {0};
+
+    if (allocated) {
+        memset(model_raw, 0, (size_t)model_bytes);
+        if (ape_type == 1u) {
+            uint16_t *ape = model_raw;
+            for (uint64_t i = 0; i < (uint64_t)width * ratio; i++) {
+                const int value = (int)((i * 17u + (i ^ (i >> 4u)) * 5u +
+                                         seed * 13u) % 127u) - 63;
+                ape[i] = test_float_to_f16((float)value / 80.0f);
+            }
+        } else {
+            float *ape = model_raw;
+            for (uint64_t i = 0; i < (uint64_t)width * ratio; i++) {
+                const int value = (int)((i * 17u + (i ^ (i >> 4u)) * 5u +
+                                         seed * 13u) % 127u) - 63;
+                ape[i] = (float)value / 80.0f;
+            }
+        }
+        float *norm = (float *)((uint8_t *)model_raw + norm_offset);
+        for (uint32_t i = 0; i < head_dim; i++) {
+            norm[i] = 0.75f + (float)((i * 7u + seed) % 19u) / 64.0f;
+        }
+        for (uint64_t i = 0; i < input_count; i++) {
+            const int kv_value = (int)((i * 29u + (i ^ (i >> 5u)) * 3u +
+                                        seed * 23u) % 181u) - 90;
+            const int sc_value = (int)((i * 31u + (i ^ (i >> 3u)) * 11u +
+                                        seed * 17u) % 173u) - 86;
+            kv_host[i] = (float)kv_value / 112.0f;
+            sc_host[i] = (float)sc_value / 96.0f;
+        }
+        kv_host[0] = -0.0f;
+        sc_host[0] = -0.0f;
+
+        // Exercise exact-add edge values in the first active APE row. Using
+        // bit patterns avoids host fast-math rewriting signed zeros or
+        // subnormals before the legacy and fused Metal paths see them.
+        const uint32_t cutoff = (n_tokens / ratio) * ratio;
+        const uint32_t edge_token = cutoff < n_tokens ? cutoff : cutoff - ratio;
+        const uint64_t edge_ape =
+            (uint64_t)((pos0 + edge_token) % ratio) * width;
+        float *edge_score = sc_host + (uint64_t)edge_token * width;
+        static const uint16_t edge_f16[] = {
+            0x0000u, 0x8000u, 0x0001u, 0x8001u,
+            0x3c00u, 0xbc00u, 0x7bffu, 0xfbffu,
+        };
+        static const uint32_t edge_f32[] = {
+            0x00000000u, 0x80000000u, 0x00000001u, 0x80000001u,
+            0x3f800000u, 0xbf800000u, 0x7f7fffffu, 0xff7fffffu,
+        };
+        static const uint32_t edge_score_f16[] = {
+            0x80000000u, 0x00000000u, 0x00000000u, 0x80000000u,
+            0xbf800000u, 0x3f800000u, 0xc77fe000u, 0x477fe000u,
+        };
+        static const uint32_t edge_score_f32[] = {
+            0x80000000u, 0x00000000u, 0x00000000u, 0x80000000u,
+            0xbf800000u, 0x3f800000u, 0xff7fffffu, 0x7f7fffffu,
+        };
+        if (ape_type == 1u) {
+            uint16_t *ape = model_raw;
+            memcpy(ape + edge_ape, edge_f16, sizeof(edge_f16));
+            for (uint32_t i = 0; i < 8u; i++) {
+                memcpy(edge_score + i, edge_score_f16 + i, sizeof(uint32_t));
+            }
+        } else {
+            uint32_t *ape = model_raw;
+            memcpy(ape + edge_ape, edge_f32, sizeof(edge_f32));
+            for (uint32_t i = 0; i < 8u; i++) {
+                memcpy(edge_score + i, edge_score_f32 + i, sizeof(uint32_t));
+            }
+        }
+        for (uint64_t i = 0; i < state_count; i++) {
+            ref_state_kv_host[i] = 1234.0f;
+            fused_state_kv_host[i] = 1234.0f;
+            ref_state_score_host[i] = -1234.0f;
+            fused_state_score_host[i] = -1234.0f;
+        }
+
+        TEST_ASSERT(ds4_gpu_tensor_write(kv, 0, kv_host, input_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(sc, 0, sc_host, input_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(
+                        ref_state_kv, 0, ref_state_kv_host, state_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(
+                        fused_state_kv, 0, fused_state_kv_host, state_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(
+                        ref_state_score, 0, ref_state_score_host, state_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(
+                        fused_state_score, 0, fused_state_score_host, state_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_set_model_map(model_raw, model_bytes) != 0);
+        ds4_gpu_set_quality(false);
+
+        if (test_pack_fusion) {
+            TEST_ASSERT(unsetenv(disable_env) == 0);
+        } else {
+            TEST_ASSERT(setenv(disable_env, "1", 1) == 0);
+        }
+        TEST_ASSERT(setenv(pack_disable_env, "1", 1) == 0);
+        TEST_ASSERT(ds4_gpu_compressor_prefill_tensor(
+            ref_comp, ref_state_kv, ref_state_score, kv, sc,
+            model_raw, model_bytes, 0, ape_type, norm_offset, 0,
+            head_dim, ratio, pos0, n_tokens, 0, 0, false,
+            10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f, 1.0e-6f) != 0);
+
+        if (test_pack_fusion) {
+            // Overwrite every persistent pack cell with qNaN payloads through
+            // the legacy replay path. This makes an omitted candidate write
+            // observable even for plane-zero padding, which normal legacy
+            // packing would otherwise leave at the correct 0/-inf values.
+            for (uint64_t i = 0; i < poison_count; i++) {
+                const uint32_t bits =
+                    0x7fc00001u + (uint32_t)(i & 0x3ffu);
+                memcpy(poison_host + i, &bits, sizeof(bits));
+            }
+            TEST_ASSERT(ds4_gpu_tensor_write(
+                            kv, 0, poison_host, input_bytes) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_write(
+                            sc, 0, poison_host, input_bytes) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_write(
+                            fused_state_kv, 0, poison_host,
+                            state_bytes) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_write(
+                            fused_state_score, 0, poison_host,
+                            state_bytes) != 0);
+            TEST_ASSERT(ds4_gpu_compressor_prefill_ratio4_replay_tensor(
+                fused_comp, fused_state_kv, fused_state_score, kv, sc,
+                model_raw, model_bytes, 0, ape_type, norm_offset, 0,
+                head_dim, 0, n_comp * ratio, 0, 0, false,
+                10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f, 1.0e-6f) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_write(
+                            kv, 0, kv_host, input_bytes) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_write(
+                            sc, 0, sc_host, input_bytes) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_write(
+                            fused_state_kv, 0, fused_state_kv_host,
+                            state_bytes) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_write(
+                            fused_state_score, 0, fused_state_score_host,
+                            state_bytes) != 0);
+            TEST_ASSERT(unsetenv(pack_disable_env) == 0);
+        } else {
+            TEST_ASSERT(unsetenv(disable_env) == 0);
+        }
+        TEST_ASSERT(ds4_gpu_compressor_prefill_tensor(
+            fused_comp, fused_state_kv, fused_state_score, kv, sc,
+            model_raw, model_bytes, 0, ape_type, norm_offset, 0,
+            head_dim, ratio, pos0, n_tokens, 0, 0, false,
+            10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f, 1.0e-6f) != 0);
+
+        if (test_pack_fusion) {
+            TEST_ASSERT(ds4_gpu_tensor_read(
+                            kv, 0, poison_host, input_bytes) != 0);
+            TEST_ASSERT(memcmp(kv_host, poison_host,
+                               (size_t)input_bytes) == 0);
+            TEST_ASSERT(ds4_gpu_tensor_read(
+                            sc, 0, poison_host, input_bytes) != 0);
+            TEST_ASSERT(memcmp(sc_host, poison_host,
+                               (size_t)input_bytes) == 0);
+        }
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        ref_comp, 0, ref_comp_host, comp_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        fused_comp, 0, fused_comp_host, comp_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        ref_state_kv, 0, ref_state_kv_host, state_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        fused_state_kv, 0, fused_state_kv_host, state_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        ref_state_score, 0, ref_state_score_host, state_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        fused_state_score, 0, fused_state_score_host,
+                        state_bytes) != 0);
+
+        comp_stats = test_compare_float_bits(
+            ref_comp_host, fused_comp_host, (size_t)comp_count);
+        state_kv_stats = test_compare_float_bits(
+            ref_state_kv_host, fused_state_kv_host, (size_t)state_count);
+        state_score_stats = test_compare_float_bits(
+            ref_state_score_host, fused_state_score_host, (size_t)state_count);
+    }
+
+    test_restore_env(disable_env, saved_disable);
+    test_restore_env(pack_disable_env, saved_pack_disable);
+    fprintf(stderr,
+            "ds4-test: compressor %s exact head=%u ratio=%u pos=%u "
+            "tokens=%u ape=%s comp=%zu/%llu state_kv=%zu/%llu "
+            "state_score=%zu/%llu max_ulp=%u/%u/%u\n",
+            test_pack_fusion ? "ratio4 pack" : "APE add",
+            head_dim, ratio, pos0, n_tokens, ape_type == 1u ? "f16" : "f32",
+            comp_stats.mismatch_count, (unsigned long long)comp_count,
+            state_kv_stats.mismatch_count, (unsigned long long)state_count,
+            state_score_stats.mismatch_count, (unsigned long long)state_count,
+            comp_stats.max_ulp, state_kv_stats.max_ulp,
+            state_score_stats.max_ulp);
+    TEST_ASSERT(comp_stats.mismatch_count == 0);
+    TEST_ASSERT(state_kv_stats.mismatch_count == 0);
+    TEST_ASSERT(state_score_stats.mismatch_count == 0);
+
+    free(model_raw);
+    free(poison_host);
+    free(fused_state_score_host);
+    free(fused_state_kv_host);
+    free(ref_state_score_host);
+    free(ref_state_kv_host);
+    free(fused_comp_host);
+    free(ref_comp_host);
+    free(sc_host);
+    free(kv_host);
+    ds4_gpu_tensor_free(fused_state_score);
+    ds4_gpu_tensor_free(fused_state_kv);
+    ds4_gpu_tensor_free(ref_state_score);
+    ds4_gpu_tensor_free(ref_state_kv);
+    ds4_gpu_tensor_free(fused_comp);
+    ds4_gpu_tensor_free(ref_comp);
+    ds4_gpu_tensor_free(sc);
+    ds4_gpu_tensor_free(kv);
+}
+
+static void test_metal_compressor_ape_add_exact(void) {
+    test_metal_compressor_ape_add_exact_case(128, 4, 3, 16, 1, 7, false);
+    test_metal_compressor_ape_add_exact_case(512, 4, 0, 16, 1, 13, false);
+    test_metal_compressor_ape_add_exact_case(512, 4, 1, 14, 0, 19, false);
+    test_metal_compressor_ape_add_exact_case(512, 128, 127, 257, 1, 31, false);
+}
+
+static void test_metal_compressor_ratio4_pack_exact(void) {
+    test_metal_compressor_ape_add_exact_case(128, 4, 0, 4, 1, 37, true);
+    test_metal_compressor_ape_add_exact_case(512, 4, 0, 8, 1, 41, true);
+    test_metal_compressor_ape_add_exact_case(512, 4, 1, 14, 0, 43, true);
+}
+
+static void test_metal_compressor_ratio4_replay_pack_exact_case(
+        uint32_t head_dim,
+        uint32_t n_tokens,
+        uint32_t seed) {
+    const uint32_t width = 2u * head_dim;
+    const uint32_t n_comp = n_tokens / 4u;
+    const uint64_t input_count = (uint64_t)n_tokens * width;
+    const uint64_t state_count = (uint64_t)8u * width;
+    const uint64_t comp_count = (uint64_t)n_comp * head_dim;
+    const uint64_t input_bytes = input_count * sizeof(float);
+    const uint64_t state_bytes = state_count * sizeof(float);
+    const uint64_t comp_bytes = comp_count * sizeof(float);
+    const uint64_t ape_bytes = (uint64_t)4u * width * sizeof(uint16_t);
+    const uint64_t page = (uint64_t)getpagesize();
+    const uint64_t norm_offset = test_round_up_u64(ape_bytes, page);
+    const uint64_t model_bytes = test_round_up_u64(
+        norm_offset + (uint64_t)head_dim * sizeof(float), page);
+
+    ds4_gpu_tensor *kv = ds4_gpu_tensor_alloc(input_bytes);
+    ds4_gpu_tensor *sc = ds4_gpu_tensor_alloc(input_bytes);
+    ds4_gpu_tensor *ref_comp = ds4_gpu_tensor_alloc(comp_bytes);
+    ds4_gpu_tensor *fused_comp = ds4_gpu_tensor_alloc(comp_bytes);
+    ds4_gpu_tensor *ref_state_kv = ds4_gpu_tensor_alloc(state_bytes);
+    ds4_gpu_tensor *ref_state_score = ds4_gpu_tensor_alloc(state_bytes);
+    ds4_gpu_tensor *fused_state_kv = ds4_gpu_tensor_alloc(state_bytes);
+    ds4_gpu_tensor *fused_state_score = ds4_gpu_tensor_alloc(state_bytes);
+    float *kv_host = malloc((size_t)input_bytes);
+    float *sc_host = malloc((size_t)input_bytes);
+    float *state_kv_host = malloc((size_t)state_bytes);
+    float *state_score_host = malloc((size_t)state_bytes);
+    float *source_after_host = malloc((size_t)input_bytes);
+    float *ref_comp_host = malloc((size_t)comp_bytes);
+    float *fused_comp_host = malloc((size_t)comp_bytes);
+    float *ref_state_kv_host = malloc((size_t)state_bytes);
+    float *fused_state_kv_host = malloc((size_t)state_bytes);
+    float *ref_state_score_host = malloc((size_t)state_bytes);
+    float *fused_state_score_host = malloc((size_t)state_bytes);
+    void *model_raw = NULL;
+    TEST_ASSERT(posix_memalign(
+                    &model_raw, (size_t)page, (size_t)model_bytes) == 0);
+
+    TEST_ASSERT(kv != NULL);
+    TEST_ASSERT(sc != NULL);
+    TEST_ASSERT(ref_comp != NULL);
+    TEST_ASSERT(fused_comp != NULL);
+    TEST_ASSERT(ref_state_kv != NULL);
+    TEST_ASSERT(ref_state_score != NULL);
+    TEST_ASSERT(fused_state_kv != NULL);
+    TEST_ASSERT(fused_state_score != NULL);
+    TEST_ASSERT(kv_host != NULL);
+    TEST_ASSERT(sc_host != NULL);
+    TEST_ASSERT(state_kv_host != NULL);
+    TEST_ASSERT(state_score_host != NULL);
+    TEST_ASSERT(source_after_host != NULL);
+    TEST_ASSERT(ref_comp_host != NULL);
+    TEST_ASSERT(fused_comp_host != NULL);
+    TEST_ASSERT(ref_state_kv_host != NULL);
+    TEST_ASSERT(fused_state_kv_host != NULL);
+    TEST_ASSERT(ref_state_score_host != NULL);
+    TEST_ASSERT(fused_state_score_host != NULL);
+    TEST_ASSERT(model_raw != NULL);
+
+    const char *ape_disable_env = "DS4_METAL_DISABLE_COMPRESSOR_APE_ADD";
+    const char *pack_disable_env =
+        "DS4_METAL_DISABLE_COMPRESSOR_RATIO4_PACK_FUSION";
+    char *saved_ape_disable = test_save_env(ape_disable_env);
+    char *saved_pack_disable = test_save_env(pack_disable_env);
+    test_float_compare_stats comp_stats = {0};
+    test_float_compare_stats state_kv_stats = {0};
+    test_float_compare_stats state_score_stats = {0};
+
+    const bool allocated = kv && sc && ref_comp && fused_comp &&
+        ref_state_kv && ref_state_score && fused_state_kv &&
+        fused_state_score && kv_host && sc_host && state_kv_host &&
+        state_score_host && source_after_host && ref_comp_host && fused_comp_host &&
+        ref_state_kv_host && fused_state_kv_host && ref_state_score_host &&
+        fused_state_score_host && model_raw;
+    if (allocated) {
+        memset(model_raw, 0, (size_t)model_bytes);
+        uint16_t *ape = model_raw;
+        for (uint64_t i = 0; i < (uint64_t)4u * width; i++) {
+            const int value =
+                (int)((i * 19u + (i ^ (i >> 3u)) * 7u + seed * 11u) %
+                      113u) - 56;
+            ape[i] = test_float_to_f16((float)value / 72.0f);
+        }
+        float *norm = (float *)((uint8_t *)model_raw + norm_offset);
+        for (uint32_t i = 0; i < head_dim; i++) {
+            norm[i] = 0.875f + (float)((i * 5u + seed) % 17u) / 64.0f;
+        }
+        for (uint64_t i = 0; i < input_count; i++) {
+            const int kv_value =
+                (int)((i * 31u + (i ^ (i >> 4u)) * 5u + seed * 13u) %
+                      193u) - 96;
+            const int sc_value =
+                (int)((i * 37u + (i ^ (i >> 5u)) * 9u + seed * 17u) %
+                      181u) - 90;
+            kv_host[i] = (float)kv_value / 104.0f;
+            sc_host[i] = (float)sc_value / 88.0f;
+        }
+        for (uint64_t i = 0; i < state_count; i++) {
+            const int kv_value =
+                (int)((i * 23u + (i ^ (i >> 2u)) * 3u + seed * 29u) %
+                      167u) - 83;
+            const int sc_value =
+                (int)((i * 41u + (i ^ (i >> 6u)) * 11u + seed * 7u) %
+                      157u) - 78;
+            state_kv_host[i] = (float)kv_value / 80.0f;
+            state_score_host[i] = (float)sc_value / 92.0f;
+        }
+        const uint32_t negative_zero = 0x80000000u;
+        memcpy(kv_host, &negative_zero, sizeof(negative_zero));
+        memcpy(state_kv_host, &negative_zero, sizeof(negative_zero));
+
+        TEST_ASSERT(ds4_gpu_tensor_write(kv, 0, kv_host, input_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(sc, 0, sc_host, input_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(
+                        ref_state_kv, 0, state_kv_host, state_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(
+                        fused_state_kv, 0, state_kv_host, state_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(
+                        ref_state_score, 0, state_score_host, state_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(
+                        fused_state_score, 0, state_score_host, state_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_set_model_map(model_raw, model_bytes) != 0);
+        ds4_gpu_set_quality(false);
+        TEST_ASSERT(unsetenv(ape_disable_env) == 0);
+        TEST_ASSERT(setenv(pack_disable_env, "1", 1) == 0);
+
+        TEST_ASSERT(ds4_gpu_compressor_prefill_ratio4_replay_tensor(
+            ref_comp, ref_state_kv, ref_state_score, kv, sc,
+            model_raw, model_bytes, 0, 1, norm_offset, 0,
+            head_dim, 0, n_tokens, 0, 0, false,
+            10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f, 1.0e-6f) != 0);
+
+        // Poison every persistent pack cell through the legacy full-fill path
+        // so a missing candidate write cannot inherit the reference value.
+        for (uint64_t i = 0; i < input_count; i++) {
+            const uint32_t bits = 0x7fc00001u + (uint32_t)(i & 0x3ffu);
+            memcpy(kv_host + i, &bits, sizeof(bits));
+            memcpy(sc_host + i, &bits, sizeof(bits));
+        }
+        for (uint64_t i = 0; i < state_count; i++) {
+            const uint32_t bits = 0x7fc00401u + (uint32_t)(i & 0x3ffu);
+            memcpy(ref_state_kv_host + i, &bits, sizeof(bits));
+            memcpy(ref_state_score_host + i, &bits, sizeof(bits));
+        }
+        TEST_ASSERT(ds4_gpu_tensor_write(kv, 0, kv_host, input_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(sc, 0, sc_host, input_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(
+                        fused_state_kv, 0, ref_state_kv_host, state_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(
+                        fused_state_score, 0, ref_state_score_host,
+                        state_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_compressor_prefill_ratio4_replay_tensor(
+            fused_comp, fused_state_kv, fused_state_score, kv, sc,
+            model_raw, model_bytes, 0, 1, norm_offset, 0,
+            head_dim, 0, n_tokens, 0, 0, false,
+            10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f, 1.0e-6f) != 0);
+
+        // Restore finite sources and the candidate's original replay state.
+        for (uint64_t i = 0; i < input_count; i++) {
+            const int kv_value =
+                (int)((i * 31u + (i ^ (i >> 4u)) * 5u + seed * 13u) %
+                      193u) - 96;
+            const int sc_value =
+                (int)((i * 37u + (i ^ (i >> 5u)) * 9u + seed * 17u) %
+                      181u) - 90;
+            kv_host[i] = (float)kv_value / 104.0f;
+            sc_host[i] = (float)sc_value / 88.0f;
+        }
+        memcpy(kv_host, &negative_zero, sizeof(negative_zero));
+        TEST_ASSERT(ds4_gpu_tensor_write(kv, 0, kv_host, input_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(sc, 0, sc_host, input_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(
+                        fused_state_kv, 0, state_kv_host, state_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(
+                        fused_state_score, 0, state_score_host,
+                        state_bytes) != 0);
+        TEST_ASSERT(unsetenv(pack_disable_env) == 0);
+        TEST_ASSERT(ds4_gpu_compressor_prefill_ratio4_replay_tensor(
+            fused_comp, fused_state_kv, fused_state_score, kv, sc,
+            model_raw, model_bytes, 0, 1, norm_offset, 0,
+            head_dim, 0, n_tokens, 0, 0, false,
+            10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f, 1.0e-6f) != 0);
+
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        kv, 0, source_after_host, input_bytes) != 0);
+        TEST_ASSERT(memcmp(kv_host, source_after_host,
+                           (size_t)input_bytes) == 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        sc, 0, source_after_host, input_bytes) != 0);
+        TEST_ASSERT(memcmp(sc_host, source_after_host,
+                           (size_t)input_bytes) == 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        ref_comp, 0, ref_comp_host, comp_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        fused_comp, 0, fused_comp_host, comp_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        ref_state_kv, 0, ref_state_kv_host, state_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        fused_state_kv, 0, fused_state_kv_host,
+                        state_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        ref_state_score, 0, ref_state_score_host,
+                        state_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        fused_state_score, 0, fused_state_score_host,
+                        state_bytes) != 0);
+
+        comp_stats = test_compare_float_bits(
+            ref_comp_host, fused_comp_host, (size_t)comp_count);
+        state_kv_stats = test_compare_float_bits(
+            ref_state_kv_host, fused_state_kv_host, (size_t)state_count);
+        state_score_stats = test_compare_float_bits(
+            ref_state_score_host, fused_state_score_host,
+            (size_t)state_count);
+    }
+
+    test_restore_env(ape_disable_env, saved_ape_disable);
+    test_restore_env(pack_disable_env, saved_pack_disable);
+    fprintf(stderr,
+            "ds4-test: compressor ratio4 replay pack exact head=%u "
+            "tokens=%u comp=%zu/%llu state_kv=%zu/%llu "
+            "state_score=%zu/%llu max_ulp=%u/%u/%u\n",
+            head_dim, n_tokens,
+            comp_stats.mismatch_count, (unsigned long long)comp_count,
+            state_kv_stats.mismatch_count, (unsigned long long)state_count,
+            state_score_stats.mismatch_count, (unsigned long long)state_count,
+            comp_stats.max_ulp, state_kv_stats.max_ulp,
+            state_score_stats.max_ulp);
+    TEST_ASSERT(comp_stats.mismatch_count == 0);
+    TEST_ASSERT(state_kv_stats.mismatch_count == 0);
+    TEST_ASSERT(state_score_stats.mismatch_count == 0);
+
+    free(model_raw);
+    free(fused_state_score_host);
+    free(ref_state_score_host);
+    free(fused_state_kv_host);
+    free(ref_state_kv_host);
+    free(fused_comp_host);
+    free(ref_comp_host);
+    free(source_after_host);
+    free(state_score_host);
+    free(state_kv_host);
+    free(sc_host);
+    free(kv_host);
+    ds4_gpu_tensor_free(fused_state_score);
+    ds4_gpu_tensor_free(fused_state_kv);
+    ds4_gpu_tensor_free(ref_state_score);
+    ds4_gpu_tensor_free(ref_state_kv);
+    ds4_gpu_tensor_free(fused_comp);
+    ds4_gpu_tensor_free(ref_comp);
+    ds4_gpu_tensor_free(sc);
+    ds4_gpu_tensor_free(kv);
+}
+
+static void test_metal_compressor_ratio4_replay_pack_exact(void) {
+    test_metal_compressor_ratio4_replay_pack_exact_case(128, 4, 47);
+    test_metal_compressor_ratio4_replay_pack_exact_case(512, 8, 53);
+}
+
+static void test_metal_compressor_ratio4_direct_pool_exact_case(
+        uint32_t head_dim,
+        uint32_t pos0,
+        uint32_t n_tokens,
+        uint32_t ape_type,
+        bool replay,
+        uint32_t seed) {
+    const uint32_t ratio = 4u;
+    const uint32_t width = 2u * head_dim;
+    const uint32_t state_rows = 8u;
+    const uint32_t n_comp = n_tokens / ratio;
+    const uint64_t input_count = (uint64_t)n_tokens * width;
+    const uint64_t state_count = (uint64_t)state_rows * width;
+    const uint64_t comp_count = (uint64_t)n_comp * head_dim;
+    const uint64_t input_bytes = input_count * sizeof(float);
+    const uint64_t state_bytes = state_count * sizeof(float);
+    const uint64_t comp_bytes = comp_count * sizeof(float);
+    const uint64_t ape_elem_bytes = ape_type == 1u ? 2u : 4u;
+    const uint64_t ape_bytes = (uint64_t)ratio * width * ape_elem_bytes;
+    const uint64_t page = (uint64_t)getpagesize();
+    const uint64_t norm_offset = test_round_up_u64(ape_bytes, page);
+    const uint64_t model_bytes = test_round_up_u64(
+        norm_offset + (uint64_t)head_dim * sizeof(float), page);
+
+    TEST_ASSERT(n_comp != 0);
+    TEST_ASSERT(!replay || ((pos0 & 3u) == 0u && (n_tokens & 3u) == 0u));
+
+    ds4_gpu_tensor *kv = ds4_gpu_tensor_alloc(input_bytes);
+    ds4_gpu_tensor *sc = ds4_gpu_tensor_alloc(input_bytes);
+    ds4_gpu_tensor *ref_comp = ds4_gpu_tensor_alloc(comp_bytes);
+    ds4_gpu_tensor *direct_comp = ds4_gpu_tensor_alloc(comp_bytes);
+    ds4_gpu_tensor *ref_state_kv = ds4_gpu_tensor_alloc(state_bytes);
+    ds4_gpu_tensor *ref_state_score = ds4_gpu_tensor_alloc(state_bytes);
+    ds4_gpu_tensor *direct_state_kv = ds4_gpu_tensor_alloc(state_bytes);
+    ds4_gpu_tensor *direct_state_score = ds4_gpu_tensor_alloc(state_bytes);
+    float *kv_host = malloc((size_t)input_bytes);
+    float *sc_host = malloc((size_t)input_bytes);
+    float *source_after_host = malloc((size_t)input_bytes);
+    float *state_kv_host = malloc((size_t)state_bytes);
+    float *state_score_host = malloc((size_t)state_bytes);
+    float *ref_comp_host = malloc((size_t)comp_bytes);
+    float *direct_comp_host = malloc((size_t)comp_bytes);
+    float *ref_state_kv_host = malloc((size_t)state_bytes);
+    float *direct_state_kv_host = malloc((size_t)state_bytes);
+    float *ref_state_score_host = malloc((size_t)state_bytes);
+    float *direct_state_score_host = malloc((size_t)state_bytes);
+    void *model_raw = NULL;
+    TEST_ASSERT(posix_memalign(
+                    &model_raw, (size_t)page, (size_t)model_bytes) == 0);
+
+    TEST_ASSERT(kv != NULL);
+    TEST_ASSERT(sc != NULL);
+    TEST_ASSERT(ref_comp != NULL);
+    TEST_ASSERT(direct_comp != NULL);
+    TEST_ASSERT(ref_state_kv != NULL);
+    TEST_ASSERT(ref_state_score != NULL);
+    TEST_ASSERT(direct_state_kv != NULL);
+    TEST_ASSERT(direct_state_score != NULL);
+    TEST_ASSERT(kv_host != NULL);
+    TEST_ASSERT(sc_host != NULL);
+    TEST_ASSERT(source_after_host != NULL);
+    TEST_ASSERT(state_kv_host != NULL);
+    TEST_ASSERT(state_score_host != NULL);
+    TEST_ASSERT(ref_comp_host != NULL);
+    TEST_ASSERT(direct_comp_host != NULL);
+    TEST_ASSERT(ref_state_kv_host != NULL);
+    TEST_ASSERT(direct_state_kv_host != NULL);
+    TEST_ASSERT(ref_state_score_host != NULL);
+    TEST_ASSERT(direct_state_score_host != NULL);
+    TEST_ASSERT(model_raw != NULL);
+
+    const char *ape_disable_env = "DS4_METAL_DISABLE_COMPRESSOR_APE_ADD";
+    const char *pack_disable_env =
+        "DS4_METAL_DISABLE_COMPRESSOR_RATIO4_PACK_FUSION";
+    const char *direct_disable_env =
+        "DS4_METAL_DISABLE_COMPRESSOR_RATIO4_DIRECT_POOL";
+    char *saved_ape_disable = test_save_env(ape_disable_env);
+    char *saved_pack_disable = test_save_env(pack_disable_env);
+    char *saved_direct_disable = test_save_env(direct_disable_env);
+    test_float_compare_stats comp_stats = {0};
+    test_float_compare_stats state_kv_stats = {0};
+    test_float_compare_stats state_score_stats = {0};
+
+    const bool allocated = kv && sc && ref_comp && direct_comp &&
+        ref_state_kv && ref_state_score && direct_state_kv &&
+        direct_state_score && kv_host && sc_host && source_after_host &&
+        state_kv_host && state_score_host && ref_comp_host &&
+        direct_comp_host && ref_state_kv_host && direct_state_kv_host &&
+        ref_state_score_host && direct_state_score_host && model_raw;
+    if (allocated) {
+        memset(model_raw, 0, (size_t)model_bytes);
+        if (ape_type == 1u) {
+            uint16_t *ape = model_raw;
+            for (uint64_t i = 0; i < (uint64_t)ratio * width; i++) {
+                const int value =
+                    (int)((i * 17u + (i ^ (i >> 4u)) * 5u + seed * 13u) %
+                          127u) - 63;
+                ape[i] = test_float_to_f16((float)value / 80.0f);
+            }
+        } else {
+            float *ape = model_raw;
+            for (uint64_t i = 0; i < (uint64_t)ratio * width; i++) {
+                const int value =
+                    (int)((i * 17u + (i ^ (i >> 4u)) * 5u + seed * 13u) %
+                          127u) - 63;
+                ape[i] = (float)value / 80.0f;
+            }
+        }
+        float *norm = (float *)((uint8_t *)model_raw + norm_offset);
+        for (uint32_t i = 0; i < head_dim; i++) {
+            norm[i] = 0.75f + (float)((i * 7u + seed) % 19u) / 64.0f;
+        }
+
+        for (uint64_t i = 0; i < input_count; i++) {
+            const uint32_t token = (uint32_t)(i / width);
+            const uint32_t col = (uint32_t)(i - (uint64_t)token * width);
+            const int kv_value =
+                (int)(((uint64_t)token * 37u + (uint64_t)col * 29u +
+                       (col >= head_dim ? 71u : 3u) + seed * 23u) %
+                      193u) - 96;
+            const int sc_value =
+                (int)(((uint64_t)token * 41u + (uint64_t)col * 31u +
+                       (col >= head_dim ? 17u : 83u) + seed * 11u) %
+                      181u) - 90;
+            kv_host[i] = (float)kv_value / 104.0f;
+            sc_host[i] = (float)sc_value / 32.0f;
+        }
+        const uint32_t negative_zero = 0x80000000u;
+        memcpy(kv_host, &negative_zero, sizeof(negative_zero));
+        memcpy(sc_host + width + head_dim, &negative_zero,
+               sizeof(negative_zero));
+
+        for (uint32_t row = 0; row < state_rows; row++) {
+            for (uint32_t col = 0; col < width; col++) {
+                const uint64_t i = (uint64_t)row * width + col;
+                if (replay && row < ratio && col < head_dim) {
+                    const int kv_value =
+                        (int)(((uint64_t)row * 43u + (uint64_t)col * 19u +
+                               seed * 29u) % 167u) - 83;
+                    const int sc_value =
+                        (int)(((uint64_t)row * 47u + (uint64_t)col * 23u +
+                               seed * 7u) % 157u) - 78;
+                    state_kv_host[i] = (float)kv_value / 80.0f;
+                    state_score_host[i] = (float)sc_value / 28.0f;
+                } else {
+                    const uint32_t kv_bits =
+                        0x7fc00001u + (uint32_t)(i & 0x3ffu);
+                    const uint32_t score_bits =
+                        0x7fc00401u + (uint32_t)(i & 0x3ffu);
+                    memcpy(state_kv_host + i, &kv_bits, sizeof(kv_bits));
+                    memcpy(state_score_host + i, &score_bits,
+                           sizeof(score_bits));
+                }
+            }
+        }
+
+        for (uint64_t i = 0; i < comp_count; i++) {
+            const uint32_t bits = 0x7fc00801u + (uint32_t)(i & 0x3ffu);
+            memcpy(ref_comp_host + i, &bits, sizeof(bits));
+            memcpy(direct_comp_host + i, &bits, sizeof(bits));
+        }
+
+        TEST_ASSERT(ds4_gpu_tensor_write(kv, 0, kv_host, input_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(sc, 0, sc_host, input_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(
+                        ref_comp, 0, ref_comp_host, comp_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(
+                        direct_comp, 0, direct_comp_host, comp_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(
+                        ref_state_kv, 0, state_kv_host, state_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(
+                        direct_state_kv, 0, state_kv_host, state_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(
+                        ref_state_score, 0, state_score_host,
+                        state_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(
+                        direct_state_score, 0, state_score_host,
+                        state_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_set_model_map(model_raw, model_bytes) != 0);
+        ds4_gpu_set_quality(false);
+
+        TEST_ASSERT(unsetenv(ape_disable_env) == 0);
+        TEST_ASSERT(setenv(direct_disable_env, "1", 1) == 0);
+        TEST_ASSERT(unsetenv(pack_disable_env) == 0);
+        int ref_ok;
+        if (replay) {
+            ref_ok = ds4_gpu_compressor_prefill_ratio4_replay_tensor(
+                ref_comp, ref_state_kv, ref_state_score, kv, sc,
+                model_raw, model_bytes, 0, ape_type, norm_offset, 0,
+                head_dim, pos0, n_tokens, 0, 0, false,
+                10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f, 1.0e-6f);
+        } else {
+            ref_ok = ds4_gpu_compressor_prefill_tensor(
+                ref_comp, ref_state_kv, ref_state_score, kv, sc,
+                model_raw, model_bytes, 0, ape_type, norm_offset, 0,
+                head_dim, ratio, pos0, n_tokens, 0, 0, false,
+                10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f, 1.0e-6f);
+        }
+        TEST_ASSERT(ref_ok != 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        kv, 0, source_after_host, input_bytes) != 0);
+        TEST_ASSERT(memcmp(kv_host, source_after_host,
+                           (size_t)input_bytes) == 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        sc, 0, source_after_host, input_bytes) != 0);
+        TEST_ASSERT(memcmp(sc_host, source_after_host,
+                           (size_t)input_bytes) == 0);
+
+        TEST_ASSERT(unsetenv(direct_disable_env) == 0);
+        TEST_ASSERT(setenv(pack_disable_env, "1", 1) == 0);
+        int direct_ok;
+        if (replay) {
+            direct_ok = ds4_gpu_compressor_prefill_ratio4_replay_tensor(
+                direct_comp, direct_state_kv, direct_state_score, kv, sc,
+                model_raw, model_bytes, 0, ape_type, norm_offset, 0,
+                head_dim, pos0, n_tokens, 0, 0, false,
+                10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f, 1.0e-6f);
+        } else {
+            direct_ok = ds4_gpu_compressor_prefill_tensor(
+                direct_comp, direct_state_kv, direct_state_score, kv, sc,
+                model_raw, model_bytes, 0, ape_type, norm_offset, 0,
+                head_dim, ratio, pos0, n_tokens, 0, 0, false,
+                10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f, 1.0e-6f);
+        }
+        TEST_ASSERT(direct_ok != 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        kv, 0, source_after_host, input_bytes) != 0);
+        TEST_ASSERT(memcmp(kv_host, source_after_host,
+                           (size_t)input_bytes) == 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        sc, 0, source_after_host, input_bytes) != 0);
+        TEST_ASSERT(memcmp(sc_host, source_after_host,
+                           (size_t)input_bytes) == 0);
+
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        ref_comp, 0, ref_comp_host, comp_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        direct_comp, 0, direct_comp_host, comp_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        ref_state_kv, 0, ref_state_kv_host,
+                        state_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        direct_state_kv, 0, direct_state_kv_host,
+                        state_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        ref_state_score, 0, ref_state_score_host,
+                        state_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        direct_state_score, 0, direct_state_score_host,
+                        state_bytes) != 0);
+
+        comp_stats = test_compare_float_bits(
+            ref_comp_host, direct_comp_host, (size_t)comp_count);
+        state_kv_stats = test_compare_float_bits(
+            ref_state_kv_host, direct_state_kv_host, (size_t)state_count);
+        state_score_stats = test_compare_float_bits(
+            ref_state_score_host, direct_state_score_host,
+            (size_t)state_count);
+    }
+
+    test_restore_env(ape_disable_env, saved_ape_disable);
+    test_restore_env(pack_disable_env, saved_pack_disable);
+    test_restore_env(direct_disable_env, saved_direct_disable);
+    fprintf(stderr,
+            "ds4-test: compressor ratio4 direct pool exact mode=%s "
+            "head=%u pos=%u tokens=%u comp_rows=%u ape=%s "
+            "comp=%zu/%llu state_kv=%zu/%llu state_score=%zu/%llu "
+            "max_ulp=%u/%u/%u\n",
+            replay ? "replay" : "prefill",
+            head_dim, pos0, n_tokens, n_comp,
+            ape_type == 1u ? "f16" : "f32",
+            comp_stats.mismatch_count, (unsigned long long)comp_count,
+            state_kv_stats.mismatch_count, (unsigned long long)state_count,
+            state_score_stats.mismatch_count,
+            (unsigned long long)state_count,
+            comp_stats.max_ulp, state_kv_stats.max_ulp,
+            state_score_stats.max_ulp);
+    TEST_ASSERT(comp_stats.mismatch_count == 0);
+    TEST_ASSERT(state_kv_stats.mismatch_count == 0);
+    TEST_ASSERT(state_score_stats.mismatch_count == 0);
+
+    free(model_raw);
+    free(direct_state_score_host);
+    free(ref_state_score_host);
+    free(direct_state_kv_host);
+    free(ref_state_kv_host);
+    free(direct_comp_host);
+    free(ref_comp_host);
+    free(state_score_host);
+    free(state_kv_host);
+    free(source_after_host);
+    free(sc_host);
+    free(kv_host);
+    ds4_gpu_tensor_free(direct_state_score);
+    ds4_gpu_tensor_free(direct_state_kv);
+    ds4_gpu_tensor_free(ref_state_score);
+    ds4_gpu_tensor_free(ref_state_kv);
+    ds4_gpu_tensor_free(direct_comp);
+    ds4_gpu_tensor_free(ref_comp);
+    ds4_gpu_tensor_free(sc);
+    ds4_gpu_tensor_free(kv);
+}
+
+static void test_metal_compressor_ratio4_direct_pool_exact(void) {
+    /* n_comp == 1 deliberately stays on the exact GGML reduction path. */
+    test_metal_compressor_ratio4_direct_pool_exact_case(
+        512, 0, 4, 1, false, 59);
+    test_metal_compressor_ratio4_direct_pool_exact_case(
+        512, 1, 16, 0, false, 61);
+    test_metal_compressor_ratio4_direct_pool_exact_case(
+        128, 3, 14, 1, false, 67);
+    test_metal_compressor_ratio4_direct_pool_exact_case(
+        512, 2048, 8, 1, true, 71);
+    test_metal_compressor_ratio4_direct_pool_exact_case(
+        128, 12, 12, 0, true, 73);
+    test_metal_compressor_ratio4_direct_pool_exact_case(
+        128, 8, 4, 1, true, 79);
+}
+
+static void test_metal_inplace_rope_pair_exact(void) {
+    typedef struct {
+        uint32_t head_dim;
+        uint32_t n_rot;
+        uint32_t n_head;
+        uint32_t n_tok;
+        uint32_t pos0;
+        bool inverse;
+        float ext_factor;
+    } rope_case;
+    static const rope_case cases[] = {
+        { 512, 64,  64,  1, UINT32_MAX, false, 1.0f },
+        { 512, 64,   1,  1,  2047, false, 1.0f },
+        { 512, 64,  64,  1, 65533,  true, 1.0f },
+        { 128, 64,  64,  1,    37, false, 0.0f },
+        { 512, 64,   4, 32,     0, false, 0.0f },
+        { 512, 64,   7, 33,  2047,  true, 1.0f },
+        { 128, 64,  64, 34, 65533, false, 1.0f },
+        { 128, 64,  64, 35,    37,  true, 0.0f },
+        { 128, 64,   4, 35, UINT32_MAX - 16u, true, 1.0f },
+    };
+    const char *disable_env = "DS4_METAL_DISABLE_INPLACE_ROPE_PAIR";
+    const char *shared_disable_env =
+        "DS4_METAL_DISABLE_SHARED_ROPE_COEFF";
+    const char *affine_disable_env =
+        "DS4_METAL_DISABLE_AFFINE_ROPE_PAIR";
+    char *saved_disable = test_save_env(disable_env);
+    char *saved_shared_disable = test_save_env(shared_disable_env);
+    char *saved_affine_disable = test_save_env(affine_disable_env);
+    size_t total_pair_mismatch = 0;
+    size_t total_shared_mismatch = 0;
+    size_t total_affine_mismatch = 0;
+    size_t total_pair_prefix_mismatch = 0;
+    size_t total_pair_tail_mismatch = 0;
+    size_t total_shared_prefix_mismatch = 0;
+    size_t total_shared_tail_mismatch = 0;
+    size_t total_affine_prefix_mismatch = 0;
+    size_t total_affine_tail_mismatch = 0;
+    size_t total_elements = 0;
+
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+        const rope_case *c = &cases[ci];
+        const size_t elements =
+            (size_t)c->n_tok * c->n_head * c->head_dim;
+        const uint64_t bytes = (uint64_t)elements * sizeof(float);
+        const uint32_t n_nope = c->head_dim - c->n_rot;
+        const float freq_base = c->ext_factor != 0.0f ? 160000.0f : 10000.0f;
+        const float freq_scale = c->ext_factor != 0.0f ? 1.0f / 16.0f : 1.0f;
+        const uint32_t n_ctx_orig = c->ext_factor != 0.0f ? 65536u : 0u;
+        float attn_factor = 1.0f;
+        if (c->ext_factor != 0.0f) {
+            attn_factor /= 1.0f + 0.1f * logf(1.0f / freq_scale);
+        }
+
+        ds4_gpu_tensor *reference = ds4_gpu_tensor_alloc(bytes);
+        ds4_gpu_tensor *pair_candidate = ds4_gpu_tensor_alloc(bytes);
+        ds4_gpu_tensor *shared_candidate = ds4_gpu_tensor_alloc(bytes);
+        ds4_gpu_tensor *affine_candidate = ds4_gpu_tensor_alloc(bytes);
+        float *input = malloc((size_t)bytes);
+        float *reference_host = malloc((size_t)bytes);
+        float *pair_host = malloc((size_t)bytes);
+        float *shared_host = malloc((size_t)bytes);
+        float *affine_host = malloc((size_t)bytes);
+        TEST_ASSERT(reference != NULL);
+        TEST_ASSERT(pair_candidate != NULL);
+        TEST_ASSERT(shared_candidate != NULL);
+        TEST_ASSERT(affine_candidate != NULL);
+        TEST_ASSERT(input != NULL);
+        TEST_ASSERT(reference_host != NULL);
+        TEST_ASSERT(pair_host != NULL);
+        TEST_ASSERT(shared_host != NULL);
+        TEST_ASSERT(affine_host != NULL);
+
+        const bool allocated = reference && pair_candidate &&
+            shared_candidate && affine_candidate && input && reference_host &&
+            pair_host && shared_host && affine_host;
+        if (allocated) {
+            for (size_t i = 0; i < elements; i++) {
+                const uint32_t key =
+                    (uint32_t)(i * 37u + (i ^ (i >> 5u)) * 11u + ci * 101u);
+                const int value = (int)(key % 4093u) - 2046;
+                input[i] = (float)value / 1024.0f;
+                if ((i + ci * 17u) % 257u == 0u) {
+                    const uint32_t negative_zero = 0x80000000u;
+                    memcpy(&input[i], &negative_zero, sizeof(negative_zero));
+                }
+            }
+
+            TEST_ASSERT(ds4_gpu_tensor_write(reference, 0, input, bytes) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_write(
+                pair_candidate, 0, input, bytes) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_write(
+                shared_candidate, 0, input, bytes) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_write(
+                affine_candidate, 0, input, bytes) != 0);
+            ds4_gpu_set_quality(false);
+
+            TEST_ASSERT(setenv(affine_disable_env, "1", 1) == 0);
+            TEST_ASSERT(setenv(disable_env, "1", 1) == 0);
+            TEST_ASSERT(setenv(shared_disable_env, "1", 1) == 0);
+            TEST_ASSERT(ds4_gpu_rope_tail_tensor(
+                reference,
+                c->n_tok,
+                c->n_head,
+                c->head_dim,
+                c->n_rot,
+                c->pos0,
+                n_ctx_orig,
+                c->inverse,
+                freq_base,
+                freq_scale,
+                c->ext_factor,
+                attn_factor,
+                32.0f,
+                1.0f) != 0);
+
+            TEST_ASSERT(unsetenv(disable_env) == 0);
+            TEST_ASSERT(ds4_gpu_rope_tail_tensor(
+                pair_candidate,
+                c->n_tok,
+                c->n_head,
+                c->head_dim,
+                c->n_rot,
+                c->pos0,
+                n_ctx_orig,
+                c->inverse,
+                freq_base,
+                freq_scale,
+                c->ext_factor,
+                attn_factor,
+                32.0f,
+                1.0f) != 0);
+
+            TEST_ASSERT(unsetenv(shared_disable_env) == 0);
+            TEST_ASSERT(ds4_gpu_rope_tail_tensor(
+                shared_candidate,
+                c->n_tok,
+                c->n_head,
+                c->head_dim,
+                c->n_rot,
+                c->pos0,
+                n_ctx_orig,
+                c->inverse,
+                freq_base,
+                freq_scale,
+                c->ext_factor,
+                attn_factor,
+                32.0f,
+                1.0f) != 0);
+
+            TEST_ASSERT(setenv(shared_disable_env, "1", 1) == 0);
+            TEST_ASSERT(unsetenv(affine_disable_env) == 0);
+            TEST_ASSERT(ds4_gpu_rope_tail_tensor(
+                affine_candidate,
+                c->n_tok,
+                c->n_head,
+                c->head_dim,
+                c->n_rot,
+                c->pos0,
+                n_ctx_orig,
+                c->inverse,
+                freq_base,
+                freq_scale,
+                c->ext_factor,
+                attn_factor,
+                32.0f,
+                1.0f) != 0);
+
+            TEST_ASSERT(ds4_gpu_tensor_read(
+                reference, 0, reference_host, bytes) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_read(
+                pair_candidate, 0, pair_host, bytes) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_read(
+                shared_candidate, 0, shared_host, bytes) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_read(
+                affine_candidate, 0, affine_host, bytes) != 0);
+
+            const test_float_compare_stats pair_stats =
+                test_compare_float_bits(
+                    reference_host, pair_host, elements);
+            const test_float_compare_stats shared_stats =
+                test_compare_float_bits(
+                    pair_host, shared_host, elements);
+            const test_float_compare_stats affine_stats =
+                test_compare_float_bits(
+                    pair_host, affine_host, elements);
+            size_t pair_prefix_mismatch = 0;
+            size_t pair_tail_mismatch = 0;
+            size_t shared_prefix_mismatch = 0;
+            size_t shared_tail_mismatch = 0;
+            size_t affine_prefix_mismatch = 0;
+            size_t affine_tail_mismatch = 0;
+            for (uint32_t t = 0; t < c->n_tok; t++) {
+                for (uint32_t h = 0; h < c->n_head; h++) {
+                    const size_t row =
+                        ((size_t)t * c->n_head + h) * c->head_dim;
+                    for (uint32_t d = 0; d < n_nope; d++) {
+                        if (memcmp(&input[row + d],
+                                   &pair_host[row + d],
+                                   sizeof(float)) != 0) {
+                            pair_prefix_mismatch++;
+                        }
+                        if (memcmp(&input[row + d],
+                                   &shared_host[row + d],
+                                   sizeof(float)) != 0) {
+                            shared_prefix_mismatch++;
+                        }
+                        if (memcmp(&input[row + d],
+                                   &affine_host[row + d],
+                                   sizeof(float)) != 0) {
+                            affine_prefix_mismatch++;
+                        }
+                    }
+                    for (uint32_t d = n_nope; d < c->head_dim; d++) {
+                        if (memcmp(&reference_host[row + d],
+                                   &pair_host[row + d],
+                                   sizeof(float)) != 0) {
+                            pair_tail_mismatch++;
+                        }
+                        if (memcmp(&pair_host[row + d],
+                                   &shared_host[row + d],
+                                   sizeof(float)) != 0) {
+                            shared_tail_mismatch++;
+                        }
+                        if (memcmp(&pair_host[row + d],
+                                   &affine_host[row + d],
+                                   sizeof(float)) != 0) {
+                            affine_tail_mismatch++;
+                        }
+                    }
+                }
+            }
+
+            fprintf(stderr,
+                    "ds4-test: in-place RoPE exactness case=%zu "
+                    "shape=%ux%ux%u pos=%u inverse=%d ext=%g "
+                    "pair=%zu/%zu shared=%zu/%zu affine=%zu/%zu "
+                    "pair_prefix=%zu pair_tail=%zu "
+                    "shared_prefix=%zu shared_tail=%zu "
+                    "affine_prefix=%zu affine_tail=%zu "
+                    "pair_max_ulp=%u shared_max_ulp=%u affine_max_ulp=%u "
+                    "pair_max_abs=%g shared_max_abs=%g affine_max_abs=%g\n",
+                    ci,
+                    c->n_tok,
+                    c->n_head,
+                    c->head_dim,
+                    c->pos0,
+                    c->inverse ? 1 : 0,
+                    c->ext_factor,
+                    pair_stats.mismatch_count,
+                    elements,
+                    shared_stats.mismatch_count,
+                    elements,
+                    affine_stats.mismatch_count,
+                    elements,
+                    pair_prefix_mismatch,
+                    pair_tail_mismatch,
+                    shared_prefix_mismatch,
+                    shared_tail_mismatch,
+                    affine_prefix_mismatch,
+                    affine_tail_mismatch,
+                    pair_stats.max_ulp,
+                    shared_stats.max_ulp,
+                    affine_stats.max_ulp,
+                    pair_stats.max_abs,
+                    shared_stats.max_abs,
+                    affine_stats.max_abs);
+            TEST_ASSERT(pair_stats.mismatch_count == 0);
+            TEST_ASSERT(shared_stats.mismatch_count == 0);
+            TEST_ASSERT(affine_stats.mismatch_count == 0);
+            TEST_ASSERT(pair_prefix_mismatch == 0);
+            TEST_ASSERT(pair_tail_mismatch == 0);
+            TEST_ASSERT(shared_prefix_mismatch == 0);
+            TEST_ASSERT(shared_tail_mismatch == 0);
+            TEST_ASSERT(affine_prefix_mismatch == 0);
+            TEST_ASSERT(affine_tail_mismatch == 0);
+            total_pair_mismatch += pair_stats.mismatch_count;
+            total_shared_mismatch += shared_stats.mismatch_count;
+            total_affine_mismatch += affine_stats.mismatch_count;
+            total_pair_prefix_mismatch += pair_prefix_mismatch;
+            total_pair_tail_mismatch += pair_tail_mismatch;
+            total_shared_prefix_mismatch += shared_prefix_mismatch;
+            total_shared_tail_mismatch += shared_tail_mismatch;
+            total_affine_prefix_mismatch += affine_prefix_mismatch;
+            total_affine_tail_mismatch += affine_tail_mismatch;
+            total_elements += elements;
+        }
+
+        free(affine_host);
+        free(shared_host);
+        free(pair_host);
+        free(reference_host);
+        free(input);
+        ds4_gpu_tensor_free(affine_candidate);
+        ds4_gpu_tensor_free(shared_candidate);
+        ds4_gpu_tensor_free(pair_candidate);
+        ds4_gpu_tensor_free(reference);
+    }
+
+    test_restore_env(disable_env, saved_disable);
+    test_restore_env(shared_disable_env, saved_shared_disable);
+    test_restore_env(affine_disable_env, saved_affine_disable);
+    fprintf(stderr,
+            "ds4-test: in-place RoPE total pair=%zu/%zu shared=%zu/%zu "
+            "affine=%zu/%zu "
+            "pair_prefix=%zu pair_tail=%zu "
+            "shared_prefix=%zu shared_tail=%zu "
+            "affine_prefix=%zu affine_tail=%zu\n",
+            total_pair_mismatch,
+            total_elements,
+            total_shared_mismatch,
+            total_elements,
+            total_affine_mismatch,
+            total_elements,
+            total_pair_prefix_mismatch,
+            total_pair_tail_mismatch,
+            total_shared_prefix_mismatch,
+            total_shared_tail_mismatch,
+            total_affine_prefix_mismatch,
+            total_affine_tail_mismatch);
+    TEST_ASSERT(total_pair_mismatch == 0);
+    TEST_ASSERT(total_shared_mismatch == 0);
+    TEST_ASSERT(total_affine_mismatch == 0);
+    TEST_ASSERT(total_pair_prefix_mismatch == 0);
+    TEST_ASSERT(total_pair_tail_mismatch == 0);
+    TEST_ASSERT(total_shared_prefix_mismatch == 0);
+    TEST_ASSERT(total_shared_tail_mismatch == 0);
+    TEST_ASSERT(total_affine_prefix_mismatch == 0);
+    TEST_ASSERT(total_affine_tail_mismatch == 0);
+}
+
+static void test_metal_contiguous_f32_f16_roundtrip_exact(void) {
+    typedef struct {
+        uint32_t n;
+        uint32_t src_offset;
+        uint32_t dst_offset;
+    } copy_case;
+    static const copy_case cases[] = {
+        { 1,  0,  0 },
+        { 3,  4,  2 },
+        { 4, 16,  8 },
+        { 5, 12,  6 },
+        { 17, 20, 10 },
+        { 65,  4,  2 },
+    };
+    const char *env_name = "DS4_METAL_DISABLE_CONTIG_F32_F16_COPY";
+    char *saved_env = test_save_env(env_name);
+    size_t half_mismatch = 0;
+    size_t half_guard_mismatch = 0;
+    size_t roundtrip_mismatch = 0;
+    size_t roundtrip_guard_mismatch = 0;
+    size_t half_total = 0;
+    size_t roundtrip_total = 0;
+
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+        const uint32_t n = cases[ci].n;
+        const uint64_t src_bytes = cases[ci].src_offset +
+                                   (uint64_t)n * sizeof(float) + 16u;
+        const uint64_t half_bytes = cases[ci].dst_offset +
+                                    (uint64_t)n * sizeof(uint16_t) + 16u;
+        const uint32_t raw_cap = 3;
+        const uint32_t raw_row = 1;
+        const uint64_t raw_bytes =
+            (uint64_t)raw_cap * n * sizeof(float);
+
+        ds4_gpu_tensor *src_base = ds4_gpu_tensor_alloc(src_bytes);
+        ds4_gpu_tensor *src_view = src_base
+            ? ds4_gpu_tensor_view(src_base,
+                                  cases[ci].src_offset,
+                                  (uint64_t)n * sizeof(float))
+            : NULL;
+        ds4_gpu_tensor *half_ref = ds4_gpu_tensor_alloc(half_bytes);
+        ds4_gpu_tensor *half_vec = ds4_gpu_tensor_alloc(half_bytes);
+        ds4_gpu_tensor *raw_ref = ds4_gpu_tensor_alloc(raw_bytes);
+        ds4_gpu_tensor *raw_vec = ds4_gpu_tensor_alloc(raw_bytes);
+        TEST_ASSERT(src_base != NULL);
+        TEST_ASSERT(src_view != NULL);
+        TEST_ASSERT(half_ref != NULL);
+        TEST_ASSERT(half_vec != NULL);
+        TEST_ASSERT(raw_ref != NULL);
+        TEST_ASSERT(raw_vec != NULL);
+
+        uint8_t *src_host = malloc((size_t)src_bytes);
+        uint16_t *half_init = malloc((size_t)half_bytes);
+        uint16_t *half_ref_host = malloc((size_t)half_bytes);
+        uint16_t *half_vec_host = malloc((size_t)half_bytes);
+        uint32_t *raw_init = malloc((size_t)raw_bytes);
+        uint32_t *raw_ref_host = malloc((size_t)raw_bytes);
+        uint32_t *raw_vec_host = malloc((size_t)raw_bytes);
+        TEST_ASSERT(src_host != NULL);
+        TEST_ASSERT(half_init != NULL);
+        TEST_ASSERT(half_ref_host != NULL);
+        TEST_ASSERT(half_vec_host != NULL);
+        TEST_ASSERT(raw_init != NULL);
+        TEST_ASSERT(raw_ref_host != NULL);
+        TEST_ASSERT(raw_vec_host != NULL);
+
+        const bool allocated = src_base && src_view && half_ref && half_vec &&
+            raw_ref && raw_vec && src_host && half_init && half_ref_host &&
+            half_vec_host && raw_init && raw_ref_host && raw_vec_host;
+        if (allocated) {
+            memset(src_host, 0x6d, (size_t)src_bytes);
+            test_fill_copy_f32_patterns(src_host + cases[ci].src_offset,
+                                        n,
+                                        (uint32_t)(ci * 7u));
+            const size_t half_words = (size_t)(half_bytes / sizeof(uint16_t));
+            for (size_t i = 0; i < half_words; i++) {
+                half_init[i] = (uint16_t)(0xa55au ^ (uint16_t)(i * 73u));
+            }
+            const size_t raw_words = (size_t)raw_cap * n;
+            for (size_t i = 0; i < raw_words; i++) {
+                raw_init[i] = 0x4a000000u + (uint32_t)i;
+            }
+
+            TEST_ASSERT(ds4_gpu_tensor_write(src_base, 0, src_host, src_bytes) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_write(half_ref, 0, half_init, half_bytes) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_write(half_vec, 0, half_init, half_bytes) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_write(raw_ref, 0, raw_init, raw_bytes) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_write(raw_vec, 0, raw_init, raw_bytes) != 0);
+
+            TEST_ASSERT(setenv(env_name, "1", 1) == 0);
+            TEST_ASSERT(ds4_gpu_tensor_copy_f32_to_f16(
+                half_ref,
+                cases[ci].dst_offset,
+                src_base,
+                cases[ci].src_offset,
+                n) != 0);
+            TEST_ASSERT(ds4_gpu_store_raw_kv_tensor(
+                raw_ref, src_view, raw_cap, raw_row, n) != 0);
+
+            TEST_ASSERT(setenv(env_name, "0", 1) == 0);
+            TEST_ASSERT(ds4_gpu_tensor_copy_f32_to_f16(
+                half_vec,
+                cases[ci].dst_offset,
+                src_base,
+                cases[ci].src_offset,
+                n) != 0);
+            TEST_ASSERT(ds4_gpu_store_raw_kv_tensor(
+                raw_vec, src_view, raw_cap, raw_row, n) != 0);
+
+            TEST_ASSERT(ds4_gpu_tensor_read(
+                half_ref, 0, half_ref_host, half_bytes) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_read(
+                half_vec, 0, half_vec_host, half_bytes) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_read(
+                raw_ref, 0, raw_ref_host, raw_bytes) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_read(
+                raw_vec, 0, raw_vec_host, raw_bytes) != 0);
+
+            const size_t half_first = cases[ci].dst_offset / sizeof(uint16_t);
+            const size_t half_last = half_first + n;
+            for (size_t i = 0; i < half_words; i++) {
+                if (half_ref_host[i] == half_vec_host[i]) continue;
+                if (i >= half_first && i < half_last) {
+                    half_mismatch++;
+                } else {
+                    half_guard_mismatch++;
+                }
+            }
+
+            const size_t raw_first = (size_t)raw_row * n;
+            const size_t raw_last = raw_first + n;
+            for (size_t i = 0; i < raw_words; i++) {
+                if (raw_ref_host[i] == raw_vec_host[i]) continue;
+                if (i >= raw_first && i < raw_last) {
+                    roundtrip_mismatch++;
+                } else {
+                    roundtrip_guard_mismatch++;
+                }
+            }
+            half_total += n;
+            roundtrip_total += n;
+        }
+
+        free(raw_vec_host);
+        free(raw_ref_host);
+        free(raw_init);
+        free(half_vec_host);
+        free(half_ref_host);
+        free(half_init);
+        free(src_host);
+        ds4_gpu_tensor_free(raw_vec);
+        ds4_gpu_tensor_free(raw_ref);
+        ds4_gpu_tensor_free(half_vec);
+        ds4_gpu_tensor_free(half_ref);
+        ds4_gpu_tensor_free(src_view);
+        ds4_gpu_tensor_free(src_base);
+    }
+
+    test_restore_env(env_name, saved_env);
+    fprintf(stderr,
+            "ds4-test: contiguous conversion exactness "
+            "f32_f16=%zu/%zu guard=%zu, f16_f32_roundtrip=%zu/%zu guard=%zu\n",
+            half_mismatch,
+            half_total,
+            half_guard_mismatch,
+            roundtrip_mismatch,
+            roundtrip_total,
+            roundtrip_guard_mismatch);
+    TEST_ASSERT(half_mismatch == 0);
+    TEST_ASSERT(half_guard_mismatch == 0);
+    TEST_ASSERT(roundtrip_mismatch == 0);
+    TEST_ASSERT(roundtrip_guard_mismatch == 0);
+}
+#endif
+
+#if defined(__APPLE__)
+static void test_metal_gathered_kv_stage_exact(void) {
+    const uint32_t head_dim = 512;
+    const uint32_t raw_cap = 7;
+    const uint32_t n_raw = 5;
+    const uint32_t n_comp = 3;
+    const uint32_t raw_starts[] = {0, 2, 5, 6};
+    const uint64_t raw_bytes =
+        (uint64_t)raw_cap * head_dim * sizeof(float);
+    const uint64_t comp_bytes =
+        (uint64_t)n_comp * head_dim * sizeof(uint16_t);
+    const uint64_t payload_bytes =
+        ((uint64_t)n_raw + n_comp) * head_dim * sizeof(uint16_t);
+    const uint64_t raw_out_bytes =
+        (uint64_t)n_raw * head_dim * sizeof(uint16_t);
+    const uint64_t raw_view_offset = 4;
+    const uint64_t comp_view_offset = 2;
+    const uint64_t dst_view_offset = 6;
+    const uint64_t raw_base_bytes = raw_view_offset + raw_bytes + 12;
+    const uint64_t comp_base_bytes = comp_view_offset + comp_bytes + 14;
+    const uint64_t dst_base_bytes = dst_view_offset + payload_bytes + 10;
+    const char *envs[] = {
+        "DS4_METAL_REQUIRE_GATHERED_KV_STAGE",
+        "DS4_METAL_DISABLE_CONTIG_F32_F16_COPY",
+        "DS4_METAL_DISABLE_CONTIG_F16_F16_COPY",
+    };
+    char *saved[sizeof(envs)/sizeof(envs[0])];
+    for (size_t i = 0; i < sizeof(envs)/sizeof(envs[0]); i++) {
+        saved[i] = test_save_env(envs[i]);
+    }
+
+    ds4_gpu_tensor *raw_base = ds4_gpu_tensor_alloc(raw_base_bytes);
+    ds4_gpu_tensor *raw = raw_base
+        ? ds4_gpu_tensor_view(raw_base, raw_view_offset, raw_bytes)
+        : NULL;
+    ds4_gpu_tensor *comp_base = ds4_gpu_tensor_alloc(comp_base_bytes);
+    ds4_gpu_tensor *comp = comp_base
+        ? ds4_gpu_tensor_view(comp_base, comp_view_offset, comp_bytes)
+        : NULL;
+    ds4_gpu_tensor *ref_base = ds4_gpu_tensor_alloc(dst_base_bytes);
+    ds4_gpu_tensor *ref = ref_base
+        ? ds4_gpu_tensor_view(ref_base, dst_view_offset, payload_bytes)
+        : NULL;
+    ds4_gpu_tensor *fused_base = ds4_gpu_tensor_alloc(dst_base_bytes);
+    ds4_gpu_tensor *fused = fused_base
+        ? ds4_gpu_tensor_view(fused_base, dst_view_offset, payload_bytes)
+        : NULL;
+    TEST_ASSERT(raw_base != NULL);
+    TEST_ASSERT(raw != NULL);
+    TEST_ASSERT(comp_base != NULL);
+    TEST_ASSERT(comp != NULL);
+    TEST_ASSERT(ref_base != NULL);
+    TEST_ASSERT(ref != NULL);
+    TEST_ASSERT(fused_base != NULL);
+    TEST_ASSERT(fused != NULL);
+
+    float *raw_host = malloc((size_t)raw_bytes);
+    uint16_t *comp_host = malloc((size_t)comp_bytes);
+    uint8_t *dst_init = malloc((size_t)dst_base_bytes);
+    uint8_t *ref_host = malloc((size_t)dst_base_bytes);
+    uint8_t *fused_host = malloc((size_t)dst_base_bytes);
+    TEST_ASSERT(raw_host != NULL);
+    TEST_ASSERT(comp_host != NULL);
+    TEST_ASSERT(dst_init != NULL);
+    TEST_ASSERT(ref_host != NULL);
+    TEST_ASSERT(fused_host != NULL);
+
+    static const uint16_t half_patterns[] = {
+        0x0000u, 0x8000u, 0x0001u, 0x03ffu, 0x0400u,
+        0x3555u, 0x3c00u, 0x3c01u, 0x7bffu, 0xfbffu,
+        0x7c00u, 0xfc00u, 0x7e00u, 0x7e01u, 0xfe55u,
+    };
+    const bool allocated = raw_base && raw && comp_base && comp &&
+        ref_base && ref && fused_base && fused && raw_host && comp_host &&
+        dst_init && ref_host && fused_host;
+    size_t raw_mismatch = 0;
+    size_t comp_mismatch = 0;
+    size_t guard_mismatch = 0;
+    if (allocated) {
+        for (uint32_t row = 0; row < raw_cap; row++) {
+            test_fill_copy_f32_patterns(
+                raw_host + (uint64_t)row * head_dim,
+                head_dim,
+                row * 17u + 3u);
+        }
+        for (uint64_t i = 0; i < (uint64_t)n_comp * head_dim; i++) {
+            comp_host[i] = half_patterns[(i * 7u + (i >> 3u)) %
+                (sizeof(half_patterns)/sizeof(half_patterns[0]))];
+        }
+        for (uint64_t i = 0; i < dst_base_bytes; i++) {
+            dst_init[i] = (uint8_t)(0xa5u ^ (uint8_t)(i * 37u));
+        }
+        TEST_ASSERT(ds4_gpu_tensor_write(
+                        raw, 0, raw_host, raw_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(
+                        comp, 0, comp_host, comp_bytes) != 0);
+        for (size_t ci = 0;
+             ci < sizeof(raw_starts)/sizeof(raw_starts[0]);
+             ci++) {
+            TEST_ASSERT(ds4_gpu_tensor_write(
+                            ref_base, 0, dst_init, dst_base_bytes) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_write(
+                            fused_base, 0, dst_init, dst_base_bytes) != 0);
+
+            TEST_ASSERT(unsetenv(envs[0]) == 0);
+            TEST_ASSERT(unsetenv(envs[1]) == 0);
+            TEST_ASSERT(unsetenv(envs[2]) == 0);
+            ds4_gpu_set_quality(true);
+            TEST_ASSERT(ds4_gpu_flash_kv_stage_f16_tensor(
+                            ref, raw, raw_cap, raw_starts[ci], n_raw,
+                            comp, 1, n_comp, head_dim) != 0);
+
+            ds4_gpu_set_quality(false);
+            TEST_ASSERT(setenv(envs[0], "1", 1) == 0);
+            TEST_ASSERT(ds4_gpu_flash_kv_stage_f16_tensor(
+                            fused, raw, raw_cap, raw_starts[ci], n_raw,
+                            comp, 1, n_comp, head_dim) != 0);
+
+            TEST_ASSERT(ds4_gpu_tensor_read(
+                            ref_base, 0, ref_host, dst_base_bytes) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_read(
+                            fused_base, 0, fused_host,
+                            dst_base_bytes) != 0);
+            for (uint64_t i = 0; i < dst_base_bytes; i++) {
+                if (i < dst_view_offset ||
+                    i >= dst_view_offset + payload_bytes) {
+                    if (ref_host[i] != dst_init[i]) guard_mismatch++;
+                    if (fused_host[i] != dst_init[i]) guard_mismatch++;
+                } else if (ref_host[i] == fused_host[i]) {
+                    continue;
+                } else if (i < dst_view_offset + raw_out_bytes) {
+                    raw_mismatch++;
+                } else {
+                    comp_mismatch++;
+                }
+            }
+        }
+
+        /* Component-copy diagnostics and quality mode prevent strict
+         * selection of the gathered kernel. */
+        TEST_ASSERT(setenv(envs[0], "1", 1) == 0);
+        TEST_ASSERT(setenv(envs[1], "1", 1) == 0);
+        TEST_ASSERT(ds4_gpu_flash_kv_stage_f16_tensor(
+                        fused, raw, raw_cap, 5, n_raw,
+                        comp, 1, n_comp, head_dim) == 0);
+        TEST_ASSERT(unsetenv(envs[1]) == 0);
+        TEST_ASSERT(setenv(envs[2], "1", 1) == 0);
+        TEST_ASSERT(ds4_gpu_flash_kv_stage_f16_tensor(
+                        fused, raw, raw_cap, 5, n_raw,
+                        comp, 1, n_comp, head_dim) == 0);
+        TEST_ASSERT(unsetenv(envs[2]) == 0);
+        ds4_gpu_set_quality(true);
+        TEST_ASSERT(ds4_gpu_flash_kv_stage_f16_tensor(
+                        fused, raw, raw_cap, 5, n_raw,
+                        comp, 1, n_comp, head_dim) == 0);
+        ds4_gpu_set_quality(false);
+    }
+
+    for (size_t i = 0; i < sizeof(envs)/sizeof(envs[0]); i++) {
+        test_restore_env(envs[i], saved[i]);
+    }
+    fprintf(stderr,
+            "ds4-test: gathered KV staging exact cases=%zu "
+            "raw_bytes=%zu comp_bytes=%zu guard_bytes=%zu\n",
+            sizeof(raw_starts)/sizeof(raw_starts[0]),
+            raw_mismatch, comp_mismatch, guard_mismatch);
+    TEST_ASSERT(raw_mismatch == 0);
+    TEST_ASSERT(comp_mismatch == 0);
+    TEST_ASSERT(guard_mismatch == 0);
+
+    free(fused_host);
+    free(ref_host);
+    free(dst_init);
+    free(comp_host);
+    free(raw_host);
+    ds4_gpu_tensor_free(fused);
+    ds4_gpu_tensor_free(fused_base);
+    ds4_gpu_tensor_free(ref);
+    ds4_gpu_tensor_free(ref_base);
+    ds4_gpu_tensor_free(comp);
+    ds4_gpu_tensor_free(comp_base);
+    ds4_gpu_tensor_free(raw);
+    ds4_gpu_tensor_free(raw_base);
+}
+
+static void test_metal_contiguous_compressed_f16_attention_exact(void) {
+    const uint32_t head_dim = 512;
+    const uint32_t n_head = 2;
+    const uint32_t raw_cap = 7;
+    const uint32_t n_raw = 5;
+    const uint32_t raw_start = 5;
+    const uint32_t n_comp = 3;
+    const uint64_t raw_bytes =
+        (uint64_t)raw_cap * head_dim * sizeof(float);
+    const uint64_t comp_bytes =
+        (uint64_t)n_comp * head_dim * sizeof(uint16_t);
+    const uint64_t q_bytes =
+        (uint64_t)n_head * head_dim * sizeof(float);
+    const uint64_t page = (uint64_t)getpagesize();
+    const char *env_name = "DS4_METAL_DISABLE_CONTIG_F16_F16_COPY";
+    static const uint16_t half_patterns[] = {
+        0x0000u, 0x8000u, 0x0001u, 0x03ffu, 0x0400u,
+        0x1001u, 0x3555u, 0x3c00u, 0x3c01u, 0x4000u,
+        0xbc00u, 0xc000u, 0x7bffu, 0xfbffu,
+    };
+
+    ds4_gpu_tensor *raw = ds4_gpu_tensor_alloc(raw_bytes);
+    ds4_gpu_tensor *comp_base = ds4_gpu_tensor_alloc(comp_bytes + 18u);
+    ds4_gpu_tensor *comp = comp_base
+        ? ds4_gpu_tensor_view(comp_base, 2u, comp_bytes)
+        : NULL;
+    ds4_gpu_tensor *q = ds4_gpu_tensor_alloc(q_bytes);
+    ds4_gpu_tensor *heads_blit = ds4_gpu_tensor_alloc(q_bytes);
+    ds4_gpu_tensor *heads_compute = ds4_gpu_tensor_alloc(q_bytes);
+    TEST_ASSERT(raw != NULL);
+    TEST_ASSERT(comp_base != NULL);
+    TEST_ASSERT(comp != NULL);
+    TEST_ASSERT(q != NULL);
+    TEST_ASSERT(heads_blit != NULL);
+    TEST_ASSERT(heads_compute != NULL);
+
+    float *raw_host = malloc((size_t)raw_bytes);
+    uint16_t *comp_host = malloc((size_t)comp_bytes);
+    float *q_host = malloc((size_t)q_bytes);
+    float *blit_host = malloc((size_t)q_bytes);
+    float *compute_host = malloc((size_t)q_bytes);
+    TEST_ASSERT(raw_host != NULL);
+    TEST_ASSERT(comp_host != NULL);
+    TEST_ASSERT(q_host != NULL);
+    TEST_ASSERT(blit_host != NULL);
+    TEST_ASSERT(compute_host != NULL);
+
+    void *model_raw = NULL;
+    TEST_ASSERT(posix_memalign(&model_raw, (size_t)page, (size_t)page) == 0);
+    const bool allocated = raw && comp_base && comp && q && heads_blit &&
+        heads_compute && raw_host && comp_host && q_host && blit_host &&
+        compute_host && model_raw;
+    char *saved_env = test_save_env(env_name);
+    test_float_compare_stats stats = {0};
+    if (allocated) {
+        memset(model_raw, 0, (size_t)page);
+        float *sinks = model_raw;
+        sinks[0] = -0.375f;
+        sinks[1] = 0.1875f;
+        for (uint64_t i = 0; i < (uint64_t)raw_cap * head_dim; i++) {
+            const int value =
+                (int)((i * 19u + (i ^ (i >> 5u)) * 7u) % 193u) - 96;
+            raw_host[i] = (float)value / 128.0f;
+        }
+        for (uint64_t i = 0; i < (uint64_t)n_comp * head_dim; i++) {
+            comp_host[i] = half_patterns[(i * 5u + (i >> 4u)) %
+                (sizeof(half_patterns) / sizeof(half_patterns[0]))];
+        }
+        for (uint32_t i = 0; i < n_head * head_dim; i++) {
+            const int value = (int)((i * 37u + (i ^ (i >> 3u)) * 11u) % 251u) - 125;
+            q_host[i] = (float)value / 96.0f;
+        }
+
+        TEST_ASSERT(ds4_gpu_tensor_write(raw, 0, raw_host, raw_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(comp, 0, comp_host, comp_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(q, 0, q_host, q_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_set_model_map(model_raw, page) != 0);
+        ds4_gpu_set_quality(false);
+
+        TEST_ASSERT(setenv(env_name, "1", 1) == 0);
+        TEST_ASSERT(ds4_gpu_attention_decode_heads_tensor(
+            heads_blit,
+            model_raw,
+            page,
+            0,
+            q,
+            raw,
+            n_raw,
+            raw_cap,
+            raw_start,
+            comp,
+            1,
+            n_comp,
+            NULL,
+            0,
+            n_head,
+            head_dim) != 0);
+
+        TEST_ASSERT(setenv(env_name, "0", 1) == 0);
+        TEST_ASSERT(ds4_gpu_attention_decode_heads_tensor(
+            heads_compute,
+            model_raw,
+            page,
+            0,
+            q,
+            raw,
+            n_raw,
+            raw_cap,
+            raw_start,
+            comp,
+            1,
+            n_comp,
+            NULL,
+            0,
+            n_head,
+            head_dim) != 0);
+
+        TEST_ASSERT(ds4_gpu_tensor_read(
+            heads_blit, 0, blit_host, q_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+            heads_compute, 0, compute_host, q_bytes) != 0);
+        stats = test_compare_float_bits(
+            blit_host, compute_host, (size_t)n_head * head_dim);
+    }
+    test_restore_env(env_name, saved_env);
+    fprintf(stderr,
+            "ds4-test: contiguous compressed-F16 staging exactness "
+            "mismatches=%zu/%u max_ulp=%u max_abs=%g\n",
+            stats.mismatch_count,
+            n_head * head_dim,
+            stats.max_ulp,
+            stats.max_abs);
+    TEST_ASSERT(stats.mismatch_count == 0);
+
+    free(model_raw);
+    free(compute_host);
+    free(blit_host);
+    free(q_host);
+    free(comp_host);
+    free(raw_host);
+    ds4_gpu_tensor_free(heads_compute);
+    ds4_gpu_tensor_free(heads_blit);
+    ds4_gpu_tensor_free(q);
+    ds4_gpu_tensor_free(comp);
+    ds4_gpu_tensor_free(comp_base);
+    ds4_gpu_tensor_free(raw);
+}
+
+static void test_metal_persistent_zero_attention_mask_exact_case(
+        uint32_t raw_cap,
+        uint32_t n_raw,
+        uint32_t raw_start,
+        uint32_t n_comp,
+        uint32_t seed) {
+    const uint32_t head_dim = 512;
+    const uint32_t n_head = 2;
+    const uint64_t raw_bytes =
+        (uint64_t)raw_cap * head_dim * sizeof(float);
+    const uint64_t comp_bytes =
+        (uint64_t)n_comp * head_dim * sizeof(uint16_t);
+    const uint64_t q_bytes =
+        (uint64_t)n_head * head_dim * sizeof(float);
+    const uint64_t mask_bytes = (uint64_t)n_comp * sizeof(float);
+    const uint64_t page = (uint64_t)getpagesize();
+
+    ds4_gpu_tensor *raw = ds4_gpu_tensor_alloc(raw_bytes);
+    ds4_gpu_tensor *comp = ds4_gpu_tensor_alloc(comp_bytes);
+    ds4_gpu_tensor *q = ds4_gpu_tensor_alloc(q_bytes);
+    ds4_gpu_tensor *comp_mask = ds4_gpu_tensor_alloc(mask_bytes);
+    ds4_gpu_tensor *legacy = ds4_gpu_tensor_alloc(q_bytes);
+    ds4_gpu_tensor *persistent = ds4_gpu_tensor_alloc(q_bytes);
+    ds4_gpu_tensor *masked = ds4_gpu_tensor_alloc(q_bytes);
+    ds4_gpu_tensor *pad_legacy = ds4_gpu_tensor_alloc(q_bytes);
+    ds4_gpu_tensor *after_mask = ds4_gpu_tensor_alloc(q_bytes);
+    TEST_ASSERT(raw != NULL);
+    TEST_ASSERT(comp != NULL);
+    TEST_ASSERT(q != NULL);
+    TEST_ASSERT(comp_mask != NULL);
+    TEST_ASSERT(legacy != NULL);
+    TEST_ASSERT(persistent != NULL);
+    TEST_ASSERT(masked != NULL);
+    TEST_ASSERT(pad_legacy != NULL);
+    TEST_ASSERT(after_mask != NULL);
+
+    float *raw_host = malloc((size_t)raw_bytes);
+    uint16_t *comp_host = malloc((size_t)comp_bytes);
+    float *q_host = malloc((size_t)q_bytes);
+    float *mask_host = malloc((size_t)mask_bytes);
+    float *legacy_host = malloc((size_t)q_bytes);
+    float *persistent_host = malloc((size_t)q_bytes);
+    float *masked_host = malloc((size_t)q_bytes);
+    float *pad_legacy_host = malloc((size_t)q_bytes);
+    float *after_mask_host = malloc((size_t)q_bytes);
+    TEST_ASSERT(raw_host != NULL);
+    TEST_ASSERT(comp_host != NULL);
+    TEST_ASSERT(q_host != NULL);
+    TEST_ASSERT(mask_host != NULL);
+    TEST_ASSERT(legacy_host != NULL);
+    TEST_ASSERT(persistent_host != NULL);
+    TEST_ASSERT(masked_host != NULL);
+    TEST_ASSERT(pad_legacy_host != NULL);
+    TEST_ASSERT(after_mask_host != NULL);
+
+    void *model_raw = NULL;
+    TEST_ASSERT(posix_memalign(&model_raw, (size_t)page, (size_t)page) == 0);
+    const bool allocated = raw && comp && q && comp_mask && legacy &&
+        persistent && masked && pad_legacy && after_mask && raw_host &&
+        comp_host && q_host && mask_host && legacy_host && persistent_host &&
+        masked_host && pad_legacy_host && after_mask_host &&
+        model_raw;
+    const char *disable_env =
+        "DS4_METAL_DISABLE_PERSISTENT_ZERO_ATTN_MASK";
+    const char *pad_disable_env =
+        "DS4_METAL_DISABLE_GATHERED_KV_PAD_FUSION";
+    const char *shared_pad_disable_env =
+        "DS4_METAL_DISABLE_SHARED_KV_PAD";
+    char *saved_disable = test_save_env(disable_env);
+    char *saved_pad_disable = test_save_env(pad_disable_env);
+    char *saved_shared_pad_disable = test_save_env(shared_pad_disable_env);
+    test_float_compare_stats persistent_stats = {0};
+    test_float_compare_stats masked_stats = {0};
+    test_float_compare_stats pad_stats = {0};
+    test_float_compare_stats after_mask_stats = {0};
+
+    if (allocated) {
+        memset(model_raw, 0, (size_t)page);
+        float *sinks = model_raw;
+        sinks[0] = -0.3125f;
+        sinks[1] = 0.21875f;
+        for (uint64_t i = 0; i < (uint64_t)raw_cap * head_dim; i++) {
+            const int value = (int)((i * 17u + (i ^ (i >> 5u)) * 11u +
+                                     seed * 13u) % 211u) - 105;
+            raw_host[i] = (float)value / 128.0f;
+        }
+        for (uint64_t i = 0; i < (uint64_t)n_comp * head_dim; i++) {
+            const int value = (int)((i * 23u + (i ^ (i >> 4u)) * 7u +
+                                     seed * 19u) % 193u) - 96;
+            comp_host[i] = test_float_to_f16((float)value / 112.0f);
+        }
+        for (uint32_t i = 0; i < n_head * head_dim; i++) {
+            const int value = (int)((i * 31u + (i ^ (i >> 3u)) * 5u +
+                                     seed * 29u) % 227u) - 113;
+            q_host[i] = (float)value / 104.0f;
+        }
+        for (uint32_t i = 0; i < n_comp; i++) {
+            mask_host[i] = i == 0 ? -8.0f : -(float)(i + 1u) / 8.0f;
+        }
+
+        TEST_ASSERT(ds4_gpu_tensor_write(raw, 0, raw_host, raw_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(comp, 0, comp_host, comp_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(q, 0, q_host, q_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(
+                        comp_mask, 0, mask_host, mask_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_set_model_map(model_raw, page) != 0);
+        ds4_gpu_set_quality(false);
+
+        TEST_ASSERT(setenv(disable_env, "1", 1) == 0);
+        TEST_ASSERT(ds4_gpu_attention_decode_heads_tensor(
+            legacy, model_raw, page, 0, q, raw,
+            n_raw, raw_cap, raw_start, comp, 1, n_comp,
+            NULL, 0, n_head, head_dim) != 0);
+
+        unsetenv(disable_env);
+        unsetenv(pad_disable_env);
+        unsetenv(shared_pad_disable_env);
+        TEST_ASSERT(ds4_gpu_attention_decode_heads_tensor(
+            persistent, model_raw, page, 0, q, raw,
+            n_raw, raw_cap, raw_start, comp, 1, n_comp,
+            NULL, 0, n_head, head_dim) != 0);
+
+        TEST_ASSERT(ds4_gpu_attention_decode_heads_tensor(
+            masked, model_raw, page, 0, q, raw,
+            n_raw, raw_cap, raw_start, comp, 1, n_comp,
+            comp_mask, 1, n_head, head_dim) != 0);
+
+        TEST_ASSERT(setenv(pad_disable_env, "1", 1) == 0);
+        TEST_ASSERT(setenv(shared_pad_disable_env, "1", 1) == 0);
+        TEST_ASSERT(ds4_gpu_attention_decode_heads_tensor(
+            pad_legacy, model_raw, page, 0, q, raw,
+            n_raw, raw_cap, raw_start, comp, 1, n_comp,
+            comp_mask, 1, n_head, head_dim) != 0);
+        unsetenv(pad_disable_env);
+        unsetenv(shared_pad_disable_env);
+
+        TEST_ASSERT(ds4_gpu_attention_decode_heads_tensor(
+            after_mask, model_raw, page, 0, q, raw,
+            n_raw, raw_cap, raw_start, comp, 1, n_comp,
+            NULL, 0, n_head, head_dim) != 0);
+
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        legacy, 0, legacy_host, q_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        persistent, 0, persistent_host, q_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        masked, 0, masked_host, q_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        pad_legacy, 0, pad_legacy_host, q_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        after_mask, 0, after_mask_host, q_bytes) != 0);
+        persistent_stats = test_compare_float_bits(
+            legacy_host, persistent_host, (size_t)n_head * head_dim);
+        masked_stats = test_compare_float_bits(
+            legacy_host, masked_host, (size_t)n_head * head_dim);
+        pad_stats = test_compare_float_bits(
+            pad_legacy_host, masked_host, (size_t)n_head * head_dim);
+        after_mask_stats = test_compare_float_bits(
+            legacy_host, after_mask_host, (size_t)n_head * head_dim);
+    }
+
+    test_restore_env(disable_env, saved_disable);
+    test_restore_env(pad_disable_env, saved_pad_disable);
+    test_restore_env(shared_pad_disable_env, saved_shared_pad_disable);
+    fprintf(stderr,
+            "ds4-test: persistent zero attention mask exact keys=%u "
+            "candidate=%zu/%u max_ulp=%u masked_diff=%zu/%u "
+            "pad_fusion=%zu/%u max_ulp=%u "
+            "after_mask=%zu/%u max_ulp=%u\n",
+            n_raw + n_comp,
+            persistent_stats.mismatch_count, n_head * head_dim,
+            persistent_stats.max_ulp,
+            masked_stats.mismatch_count, n_head * head_dim,
+            pad_stats.mismatch_count, n_head * head_dim,
+            pad_stats.max_ulp,
+            after_mask_stats.mismatch_count, n_head * head_dim,
+            after_mask_stats.max_ulp);
+    TEST_ASSERT(persistent_stats.mismatch_count == 0);
+    TEST_ASSERT(masked_stats.mismatch_count != 0);
+    TEST_ASSERT(pad_stats.mismatch_count == 0);
+    TEST_ASSERT(after_mask_stats.mismatch_count == 0);
+
+    free(model_raw);
+    free(after_mask_host);
+    free(pad_legacy_host);
+    free(masked_host);
+    free(persistent_host);
+    free(legacy_host);
+    free(mask_host);
+    free(q_host);
+    free(comp_host);
+    free(raw_host);
+    ds4_gpu_tensor_free(after_mask);
+    ds4_gpu_tensor_free(pad_legacy);
+    ds4_gpu_tensor_free(masked);
+    ds4_gpu_tensor_free(persistent);
+    ds4_gpu_tensor_free(legacy);
+    ds4_gpu_tensor_free(comp_mask);
+    ds4_gpu_tensor_free(q);
+    ds4_gpu_tensor_free(comp);
+    ds4_gpu_tensor_free(raw);
+}
+
+static void test_metal_persistent_zero_attention_mask_exact(void) {
+    test_metal_persistent_zero_attention_mask_exact_case(7, 5, 5, 3, 11);
+    test_metal_persistent_zero_attention_mask_exact_case(37, 29, 35, 3, 23);
+}
+
+typedef enum {
+    TEST_METAL_PREFILL_MASK_CACHE_RAW = 1,
+    TEST_METAL_PREFILL_MASK_CACHE_RATIO4 = 2,
+    TEST_METAL_PREFILL_MASK_CACHE_RATIO128 = 3,
+} test_metal_prefill_mask_cache_kind;
 
 typedef struct {
-    ds4_gpu_tensor *base;
-    ds4_gpu_tensor *view;
-    uint64_t prefix;
-    uint64_t payload;
-    uint64_t total;
-} test_metal_guarded_tensor;
+    uint32_t n_tokens;
+    uint32_t n_comp;
+    uint32_t window;
+    uint32_t ratio;
+} test_metal_prefill_mask_cache_shape;
 
-static test_metal_guarded_tensor test_metal_guarded_tensor_alloc(
-        uint64_t payload, uint64_t prefix_floats, uint64_t suffix_floats) {
-    test_metal_guarded_tensor g = {
-        .prefix = prefix_floats * sizeof(float),
-        .payload = payload,
-        .total = (prefix_floats + suffix_floats) * sizeof(float) + payload,
+static int test_metal_zero_prefix_prefill_mask_cache_call(
+        test_metal_prefill_mask_cache_kind  kind,
+        ds4_gpu_tensor                    *heads,
+        const void                        *model_map,
+        uint64_t                           model_size,
+        const ds4_gpu_tensor              *q,
+        const ds4_gpu_tensor              *raw,
+        const ds4_gpu_tensor              *comp,
+        const ds4_gpu_tensor              *comp_mask,
+        const test_metal_prefill_mask_cache_shape *shape,
+        bool                               masked,
+        uint32_t                           n_head,
+        uint32_t                           head_dim) {
+    if (kind == TEST_METAL_PREFILL_MASK_CACHE_RAW) {
+        if (masked) return 0;
+        return ds4_gpu_attention_prefill_raw_heads_tensor(
+            heads, model_map, model_size, 0, q, raw,
+            shape->n_tokens, shape->window, n_head, head_dim);
+    }
+
+    if (masked) {
+        return ds4_gpu_attention_prefill_masked_mixed_heads_tensor(
+            heads, model_map, model_size, 0, q, raw, comp, 1, comp_mask,
+            shape->n_tokens, shape->n_comp, shape->window, shape->ratio,
+            n_head, head_dim);
+    }
+
+    return ds4_gpu_attention_prefill_static_mixed_heads_tensor(
+        heads, model_map, model_size, 0, q, raw, comp, 1,
+        shape->n_tokens, shape->n_comp, shape->window, shape->ratio,
+        n_head, head_dim);
+}
+
+static bool test_metal_zero_prefix_prefill_mask_cache_run(
+        test_metal_prefill_mask_cache_kind  kind,
+        ds4_gpu_tensor                    *heads,
+        const void                        *model_map,
+        uint64_t                           model_size,
+        const ds4_gpu_tensor              *q,
+        const ds4_gpu_tensor              *raw,
+        const ds4_gpu_tensor              *comp,
+        const ds4_gpu_tensor              *comp_mask,
+        const test_metal_prefill_mask_cache_shape *shape,
+        bool                               masked,
+        uint32_t                           n_head,
+        uint32_t                           head_dim,
+        float                             *host) {
+    const uint64_t bytes =
+        (uint64_t)shape->n_tokens * n_head * head_dim * sizeof(float);
+    const int call_ok = test_metal_zero_prefix_prefill_mask_cache_call(
+        kind, heads, model_map, model_size, q, raw, comp, comp_mask,
+        shape, masked, n_head, head_dim);
+    TEST_ASSERT(call_ok != 0);
+    if (!call_ok) return false;
+
+    const int read_ok = ds4_gpu_tensor_read(heads, 0, host, bytes);
+    TEST_ASSERT(read_ok != 0);
+    return read_ok != 0;
+}
+
+static void test_metal_zero_prefix_prefill_mask_cache_compare(
+        const float *expected,
+        const float *actual,
+        size_t       count,
+        size_t      *total_mismatches,
+        uint32_t    *max_ulp) {
+    const test_float_compare_stats stats =
+        test_compare_float_bits(expected, actual, count);
+    *total_mismatches += stats.mismatch_count;
+    if (stats.max_ulp > *max_ulp) *max_ulp = stats.max_ulp;
+}
+
+static void test_metal_zero_prefix_prefill_mask_cache_exact_kind(
+        test_metal_prefill_mask_cache_kind kind,
+        uint32_t                           seed) {
+    const uint32_t head_dim = 512;
+    const uint32_t n_head = 1;
+    const uint32_t max_tokens = 129;
+    const uint32_t max_comp = 32;
+    const uint64_t raw_count = (uint64_t)max_tokens * head_dim;
+    const uint64_t comp_count = (uint64_t)max_comp * head_dim;
+    const uint64_t q_count = (uint64_t)max_tokens * n_head * head_dim;
+    const uint64_t mask_count = (uint64_t)max_tokens * max_comp;
+    const uint64_t raw_bytes = raw_count * sizeof(float);
+    const uint64_t comp_bytes = comp_count * sizeof(uint16_t);
+    const uint64_t q_bytes = q_count * sizeof(float);
+    const uint64_t mask_bytes = mask_count * sizeof(float);
+    const uint64_t page = (uint64_t)getpagesize();
+
+    const test_metal_prefill_mask_cache_shape shape_a = {
+        .n_tokens = 128,
+        .n_comp = kind == TEST_METAL_PREFILL_MASK_CACHE_RAW ? 0u :
+                  (kind == TEST_METAL_PREFILL_MASK_CACHE_RATIO4 ? 32u : 1u),
+        .window = 128,
+        .ratio = kind == TEST_METAL_PREFILL_MASK_CACHE_RATIO4 ? 4u :
+                 (kind == TEST_METAL_PREFILL_MASK_CACHE_RATIO128 ? 128u : 0u),
     };
-    g.base = ds4_gpu_tensor_alloc(g.total);
-    g.view = g.base ? ds4_gpu_tensor_view(g.base, g.prefix, payload) : NULL;
-    TEST_ASSERT(g.base != NULL && g.view != NULL);
-    return g;
-}
+    const test_metal_prefill_mask_cache_shape shape_b = {
+        .n_tokens = 129,
+        .n_comp = kind == TEST_METAL_PREFILL_MASK_CACHE_RAW ? 0u :
+                  (kind == TEST_METAL_PREFILL_MASK_CACHE_RATIO4 ? 31u : 2u),
+        .window = 63,
+        .ratio = shape_a.ratio,
+    };
+    const size_t count_a =
+        (size_t)shape_a.n_tokens * n_head * head_dim;
+    const size_t count_b =
+        (size_t)shape_b.n_tokens * n_head * head_dim;
 
-static void test_metal_guarded_tensor_free(test_metal_guarded_tensor *g) {
-    ds4_gpu_tensor_free(g->view);
-    ds4_gpu_tensor_free(g->base);
-    memset(g, 0, sizeof(*g));
-}
+    ds4_gpu_tensor *raw = ds4_gpu_tensor_alloc(raw_bytes);
+    ds4_gpu_tensor *comp = ds4_gpu_tensor_alloc(comp_bytes);
+    ds4_gpu_tensor *q = ds4_gpu_tensor_alloc(q_bytes);
+    ds4_gpu_tensor *comp_mask = ds4_gpu_tensor_alloc(mask_bytes);
+    ds4_gpu_tensor *heads = ds4_gpu_tensor_alloc(q_bytes);
+    float *raw_host = malloc((size_t)raw_bytes);
+    uint16_t *comp_host = malloc((size_t)comp_bytes);
+    float *q_host = calloc((size_t)q_count, sizeof(float));
+    float *mask_host = malloc((size_t)mask_bytes);
+    float *ref_a = malloc((size_t)q_bytes);
+    float *ref_b = malloc((size_t)q_bytes);
+    float *actual = malloc((size_t)q_bytes);
+    float *masked_actual = malloc((size_t)q_bytes);
+    void *model_raw = NULL;
+    TEST_ASSERT(posix_memalign(&model_raw, (size_t)page, (size_t)page) == 0);
 
-static void test_metal_guarded_tensor_check(
-        const test_metal_guarded_tensor *g, uint64_t used, float guard) {
-    TEST_ASSERT(used <= g->payload);
-    float *host = malloc((size_t)g->total);
-    TEST_ASSERT(host != NULL);
-    if (!host) return;
-    TEST_ASSERT(ds4_gpu_tensor_read(g->base, 0, host, g->total) != 0);
-    const uint64_t prefix_n = g->prefix / sizeof(float);
-    const uint64_t suffix_at = (g->prefix + used) / sizeof(float);
-    const uint64_t total_n = g->total / sizeof(float);
-    for (uint64_t i = 0; i < prefix_n; i++) {
-        TEST_ASSERT(memcmp(&host[i], &guard, sizeof(float)) == 0);
+    TEST_ASSERT(raw != NULL);
+    TEST_ASSERT(comp != NULL);
+    TEST_ASSERT(q != NULL);
+    TEST_ASSERT(comp_mask != NULL);
+    TEST_ASSERT(heads != NULL);
+    TEST_ASSERT(raw_host != NULL);
+    TEST_ASSERT(comp_host != NULL);
+    TEST_ASSERT(q_host != NULL);
+    TEST_ASSERT(mask_host != NULL);
+    TEST_ASSERT(ref_a != NULL);
+    TEST_ASSERT(ref_b != NULL);
+    TEST_ASSERT(actual != NULL);
+    TEST_ASSERT(masked_actual != NULL);
+    TEST_ASSERT(model_raw != NULL);
+
+    const char *disable_env =
+        "DS4_METAL_DISABLE_ZERO_PREFIX_PREFILL_MASK_CACHE";
+    char *saved_disable = test_save_env(disable_env);
+    size_t total_mismatches = 0;
+    uint32_t max_ulp = 0;
+    size_t key_difference = 0;
+    size_t masked_difference = 0;
+
+    const bool allocated = raw && comp && q && comp_mask && heads &&
+        raw_host && comp_host && q_host && mask_host && ref_a && ref_b &&
+        actual && masked_actual && model_raw;
+    if (allocated) {
+        memset(model_raw, 0, (size_t)page);
+        ((float *)model_raw)[0] = -1.0f;
+
+        for (uint32_t row = 0; row < max_tokens; row++) {
+            for (uint32_t col = 0; col < head_dim; col++) {
+                const int value = (int)((row * 37u + col * 17u +
+                                         (col ^ (col >> 3u)) * 5u +
+                                         seed * 13u) % 257u) - 128;
+                raw_host[(uint64_t)row * head_dim + col] =
+                    (float)value / 256.0f;
+            }
+        }
+        for (uint32_t row = 0; row < max_comp; row++) {
+            for (uint32_t col = 0; col < head_dim; col++) {
+                const int value = (int)((row * 29u + col * 11u +
+                                         (col ^ (col >> 4u)) * 7u +
+                                         seed * 19u) % 193u) - 96;
+                comp_host[(uint64_t)row * head_dim + col] =
+                    test_float_to_f16(0.375f + (float)value / 384.0f);
+            }
+        }
+        for (uint64_t i = 0; i < mask_count; i++) {
+            mask_host[i] = -65504.0f;
+        }
+        if (shape_a.n_comp != 0) {
+            for (uint32_t row = 0; row < shape_a.n_tokens; row++) {
+                const uint32_t visible = (row + 1u) / shape_a.ratio;
+                for (uint32_t col = 0; col < shape_a.n_comp; col++) {
+                    if (col < visible) {
+                        mask_host[(uint64_t)row * shape_a.n_comp + col] =
+                            (col & 1u) != 0u ? -2.0f : -65504.0f;
+                    }
+                }
+            }
+        }
+
+        TEST_ASSERT(ds4_gpu_tensor_write(raw, 0, raw_host, raw_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(comp, 0, comp_host, comp_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(q, 0, q_host, q_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(
+                        comp_mask, 0, mask_host, mask_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_set_model_map(model_raw, page) != 0);
+        ds4_gpu_set_quality(false);
+
+        TEST_ASSERT(setenv(disable_env, "1", 1) == 0);
+        const bool have_ref_a =
+            test_metal_zero_prefix_prefill_mask_cache_run(
+                kind, heads, model_raw, page, q, raw, comp, comp_mask,
+                &shape_a, false, n_head, head_dim, ref_a);
+        const bool have_ref_b =
+            test_metal_zero_prefix_prefill_mask_cache_run(
+                kind, heads, model_raw, page, q, raw, comp, comp_mask,
+                &shape_b, false, n_head, head_dim, ref_b);
+
+        if (have_ref_a && have_ref_b) {
+            const test_float_compare_stats key_stats =
+                test_compare_float_bits(ref_a, ref_b, count_a);
+            key_difference = key_stats.mismatch_count;
+            TEST_ASSERT(key_difference != 0);
+        }
+
+        TEST_ASSERT(unsetenv(disable_env) == 0);
+
+        if (test_metal_zero_prefix_prefill_mask_cache_run(
+                kind, heads, model_raw, page, q, raw, comp, comp_mask,
+                &shape_a, false, n_head, head_dim, actual) && have_ref_a) {
+            test_metal_zero_prefix_prefill_mask_cache_compare(
+                ref_a, actual, count_a, &total_mismatches, &max_ulp);
+        }
+        if (test_metal_zero_prefix_prefill_mask_cache_run(
+                kind, heads, model_raw, page, q, raw, comp, comp_mask,
+                &shape_a, false, n_head, head_dim, actual) && have_ref_a) {
+            test_metal_zero_prefix_prefill_mask_cache_compare(
+                ref_a, actual, count_a, &total_mismatches, &max_ulp);
+        }
+
+        if (kind != TEST_METAL_PREFILL_MASK_CACHE_RAW) {
+            if (test_metal_zero_prefix_prefill_mask_cache_run(
+                    kind, heads, model_raw, page, q, raw, comp, comp_mask,
+                    &shape_a, true, n_head, head_dim, masked_actual) &&
+                have_ref_a) {
+                const test_float_compare_stats masked_stats =
+                    test_compare_float_bits(ref_a, masked_actual, count_a);
+                masked_difference = masked_stats.mismatch_count;
+                TEST_ASSERT(masked_difference != 0);
+            }
+            if (test_metal_zero_prefix_prefill_mask_cache_run(
+                    kind, heads, model_raw, page, q, raw, comp, comp_mask,
+                    &shape_a, false, n_head, head_dim, actual) && have_ref_a) {
+                test_metal_zero_prefix_prefill_mask_cache_compare(
+                    ref_a, actual, count_a,
+                    &total_mismatches, &max_ulp);
+            }
+        }
+
+        if (test_metal_zero_prefix_prefill_mask_cache_run(
+                kind, heads, model_raw, page, q, raw, comp, comp_mask,
+                &shape_b, false, n_head, head_dim, actual) && have_ref_b) {
+            test_metal_zero_prefix_prefill_mask_cache_compare(
+                ref_b, actual, count_b, &total_mismatches, &max_ulp);
+        }
+        if (test_metal_zero_prefix_prefill_mask_cache_run(
+                kind, heads, model_raw, page, q, raw, comp, comp_mask,
+                &shape_a, false, n_head, head_dim, actual) && have_ref_a) {
+            test_metal_zero_prefix_prefill_mask_cache_compare(
+                ref_a, actual, count_a, &total_mismatches, &max_ulp);
+        }
     }
-    for (uint64_t i = suffix_at; i < total_n; i++) {
-        TEST_ASSERT(memcmp(&host[i], &guard, sizeof(float)) == 0);
-    }
-    free(host);
+
+    test_restore_env(disable_env, saved_disable);
+    const char *kind_name = kind == TEST_METAL_PREFILL_MASK_CACHE_RAW ? "raw" :
+        (kind == TEST_METAL_PREFILL_MASK_CACHE_RATIO4 ? "ratio4" : "ratio128");
+    fprintf(stderr,
+            "ds4-test: zero-prefix prefill mask cache %s exact "
+            "mismatches=%zu max_ulp=%u key_diff=%zu masked_diff=%zu\n",
+            kind_name, total_mismatches, max_ulp,
+            key_difference, masked_difference);
+    TEST_ASSERT(total_mismatches == 0);
+    TEST_ASSERT(max_ulp == 0);
+
+    free(model_raw);
+    free(masked_actual);
+    free(actual);
+    free(ref_b);
+    free(ref_a);
+    free(mask_host);
+    free(q_host);
+    free(comp_host);
+    free(raw_host);
+    ds4_gpu_tensor_free(heads);
+    ds4_gpu_tensor_free(comp_mask);
+    ds4_gpu_tensor_free(q);
+    ds4_gpu_tensor_free(comp);
+    ds4_gpu_tensor_free(raw);
 }
 
-static void test_metal_tensor_memcmp(
-        const char *label, const ds4_gpu_tensor *a, const ds4_gpu_tensor *b,
-        uint64_t bytes, uint32_t B, uint32_t mode) {
-    uint8_t *ah = malloc((size_t)bytes);
-    uint8_t *bh = malloc((size_t)bytes);
-    TEST_ASSERT(ah != NULL && bh != NULL);
-    if (!ah || !bh) {
-        free(ah);
-        free(bh);
+static void test_metal_zero_prefix_prefill_mask_cache_exact(void) {
+    test_metal_zero_prefix_prefill_mask_cache_exact_kind(
+        TEST_METAL_PREFILL_MASK_CACHE_RAW, 41);
+    test_metal_zero_prefix_prefill_mask_cache_exact_kind(
+        TEST_METAL_PREFILL_MASK_CACHE_RATIO4, 43);
+    test_metal_zero_prefix_prefill_mask_cache_exact_kind(
+        TEST_METAL_PREFILL_MASK_CACHE_RATIO128, 47);
+}
+#endif
+
+#if defined(__APPLE__)
+static void test_metal_hc_split_weighted_sum_norm_batch_exact(void) {
+    /* Compare the batched HC+RMSNorm fusion against the exact two-dispatch
+     * sequence used by the reference path at DS4's production dimensions. */
+    const uint32_t n_embd = 7168;
+    const uint32_t n_hc = 4;
+    const uint32_t n_rows = 3;
+    const uint32_t sinkhorn_iters = 20;
+    const float hc_eps = 1.0e-6f;
+    const float norm_eps = 1.0e-6f;
+    const uint64_t mix_hc = 2ull * n_hc + (uint64_t)n_hc * n_hc;
+    const uint64_t page = (uint64_t)getpagesize();
+    const uint64_t scale_offset = 0;
+    const uint64_t base_offset = test_round_up_u64(3u * sizeof(float), page);
+    const uint64_t norm_weight_offset =
+        test_round_up_u64(base_offset + mix_hc * sizeof(float), page);
+    const uint64_t model_alloc = test_round_up_u64(
+        norm_weight_offset + (uint64_t)n_embd * sizeof(float), page);
+    const uint64_t mix_bytes = (uint64_t)n_rows * mix_hc * sizeof(float);
+    const uint64_t residual_bytes =
+        (uint64_t)n_rows * n_hc * n_embd * sizeof(float);
+    const uint64_t out_bytes = (uint64_t)n_rows * n_embd * sizeof(float);
+
+    void *model_raw = NULL;
+    TEST_ASSERT(posix_memalign(&model_raw, (size_t)page, (size_t)model_alloc) == 0);
+    if (!model_raw) return;
+    memset(model_raw, 0, (size_t)model_alloc);
+
+    float *scale = (float *)((uint8_t *)model_raw + scale_offset);
+    float *base = (float *)((uint8_t *)model_raw + base_offset);
+    float *norm_weight = (float *)((uint8_t *)model_raw + norm_weight_offset);
+    scale[0] = 0.625f;
+    scale[1] = -0.75f;
+    scale[2] = 0.4375f;
+    for (uint32_t i = 0; i < mix_hc; i++) {
+        const int value = (int)((i * 17u + 5u) % 29u) - 14;
+        base[i] = (float)value / 16.0f;
+    }
+    for (uint32_t i = 0; i < n_embd; i++) {
+        norm_weight[i] = 0.5f + (float)((i * 13u + 7u) % 31u) / 32.0f;
+    }
+
+    ds4_gpu_tensor *mix = ds4_gpu_tensor_alloc(mix_bytes);
+    ds4_gpu_tensor *residual = ds4_gpu_tensor_alloc(residual_bytes);
+    ds4_gpu_tensor *ref_split = ds4_gpu_tensor_alloc(mix_bytes);
+    ds4_gpu_tensor *fused_split = ds4_gpu_tensor_alloc(mix_bytes);
+    ds4_gpu_tensor *ref_out = ds4_gpu_tensor_alloc(out_bytes);
+    ds4_gpu_tensor *fused_out = ds4_gpu_tensor_alloc(out_bytes);
+    ds4_gpu_tensor *ref_norm = ds4_gpu_tensor_alloc(out_bytes);
+    ds4_gpu_tensor *fused_norm = ds4_gpu_tensor_alloc(out_bytes);
+    TEST_ASSERT(mix != NULL);
+    TEST_ASSERT(residual != NULL);
+    TEST_ASSERT(ref_split != NULL);
+    TEST_ASSERT(fused_split != NULL);
+    TEST_ASSERT(ref_out != NULL);
+    TEST_ASSERT(fused_out != NULL);
+    TEST_ASSERT(ref_norm != NULL);
+    TEST_ASSERT(fused_norm != NULL);
+    if (!mix || !residual || !ref_split || !fused_split ||
+        !ref_out || !fused_out || !ref_norm || !fused_norm) {
+        ds4_gpu_tensor_free(mix);
+        ds4_gpu_tensor_free(residual);
+        ds4_gpu_tensor_free(ref_split);
+        ds4_gpu_tensor_free(fused_split);
+        ds4_gpu_tensor_free(ref_out);
+        ds4_gpu_tensor_free(fused_out);
+        ds4_gpu_tensor_free(ref_norm);
+        ds4_gpu_tensor_free(fused_norm);
+        free(model_raw);
         return;
     }
-    TEST_ASSERT(ds4_gpu_tensor_read(a, 0, ah, bytes) != 0);
-    TEST_ASSERT(ds4_gpu_tensor_read(b, 0, bh, bytes) != 0);
-    if (memcmp(ah, bh, (size_t)bytes) != 0) {
-        uint64_t at = 0;
-        while (at < bytes && ah[at] == bh[at]) at++;
-        fprintf(stderr,
-                "ds4-test: %s mismatch B=%u mode=%u byte=%llu\n",
-                label, B, mode, (unsigned long long)at);
-        TEST_ASSERT(false);
+
+    float *mix_host = malloc((size_t)mix_bytes);
+    float *residual_host = malloc((size_t)residual_bytes);
+    float *ref_split_host = malloc((size_t)mix_bytes);
+    float *fused_split_host = malloc((size_t)mix_bytes);
+    float *ref_out_host = malloc((size_t)out_bytes);
+    float *fused_out_host = malloc((size_t)out_bytes);
+    float *ref_norm_host = malloc((size_t)out_bytes);
+    float *fused_norm_host = malloc((size_t)out_bytes);
+    TEST_ASSERT(mix_host != NULL);
+    TEST_ASSERT(residual_host != NULL);
+    TEST_ASSERT(ref_split_host != NULL);
+    TEST_ASSERT(fused_split_host != NULL);
+    TEST_ASSERT(ref_out_host != NULL);
+    TEST_ASSERT(fused_out_host != NULL);
+    TEST_ASSERT(ref_norm_host != NULL);
+    TEST_ASSERT(fused_norm_host != NULL);
+    if (!mix_host || !residual_host || !ref_split_host || !fused_split_host ||
+        !ref_out_host || !fused_out_host || !ref_norm_host || !fused_norm_host) {
+        free(mix_host);
+        free(residual_host);
+        free(ref_split_host);
+        free(fused_split_host);
+        free(ref_out_host);
+        free(fused_out_host);
+        free(ref_norm_host);
+        free(fused_norm_host);
+        ds4_gpu_tensor_free(mix);
+        ds4_gpu_tensor_free(residual);
+        ds4_gpu_tensor_free(ref_split);
+        ds4_gpu_tensor_free(fused_split);
+        ds4_gpu_tensor_free(ref_out);
+        ds4_gpu_tensor_free(fused_out);
+        ds4_gpu_tensor_free(ref_norm);
+        ds4_gpu_tensor_free(fused_norm);
+        free(model_raw);
+        return;
     }
-    free(ah);
-    free(bh);
-}
 
-static void test_metal_shared_gate_up_batch_exact(void) {
-    enum { MAX_B = 8 };
-    const uint32_t in_dim = 2048;
-    const uint32_t out_dim = 67;
-    const float clamps[] = {0.0f, 7.0f};
-    const float guard = -27182.5f;
-    const uint64_t gate_offset = 64;
-    const uint64_t row_bytes = (uint64_t)(in_dim / 32u) * 34u;
-    const uint64_t weight_bytes = (uint64_t)out_dim * row_bytes;
-    const uint64_t up_offset = gate_offset + weight_bytes + 64u;
-    const uint64_t weight_alloc = test_round_up_u64(
-        up_offset + weight_bytes + 64u, (uint64_t)getpagesize());
-    const uint64_t x_row = (uint64_t)in_dim * sizeof(float);
-    const uint64_t out_row = (uint64_t)out_dim * sizeof(float);
-
-    void *weights = NULL;
-    TEST_ASSERT(posix_memalign(&weights, (size_t)getpagesize(),
-                               (size_t)weight_alloc) == 0);
-    if (!weights) return;
-    memset(weights, 0xa5, (size_t)weight_alloc);
-    test_fill_q8_0_weights((uint8_t *)weights + gate_offset, in_dim, out_dim);
-    test_fill_q8_0_weights((uint8_t *)weights + up_offset, in_dim, out_dim);
-    for (uint32_t o = 0; o < out_dim; o++) {
-        uint8_t *row = (uint8_t *)weights + up_offset + (uint64_t)o * row_bytes;
-        for (uint32_t block = 0; block < in_dim / 32u; block++) {
-            int8_t *qs = (int8_t *)(row + (uint64_t)block * 34u + 2u);
-            for (uint32_t i = 0; i < 32; i += 3) {
-                qs[i] = qs[i] == INT8_MIN ? INT8_MAX : (int8_t)-qs[i];
+    for (uint32_t row = 0; row < n_rows; row++) {
+        for (uint32_t i = 0; i < mix_hc; i++) {
+            const int value =
+                (int)(((row + 1u) * 19u + i * 11u + (i ^ row) * 3u) % 47u) - 23;
+            mix_host[(uint64_t)row * mix_hc + i] = (float)value / 9.0f;
+        }
+        for (uint32_t hc = 0; hc < n_hc; hc++) {
+            for (uint32_t d = 0; d < n_embd; d++) {
+                const uint32_t key =
+                    d * 37u + hc * 173u + row * 997u + ((d >> 3u) ^ (d * 7u));
+                const int value = (int)(key % 2047u) - 1023;
+                residual_host[((uint64_t)row * n_hc + hc) * n_embd + d] =
+                    (float)value / 512.0f;
             }
         }
     }
 
-    test_metal_guarded_tensor x =
-        test_metal_guarded_tensor_alloc(MAX_B * x_row, 5, 7);
-    test_metal_guarded_tensor fused_gate =
-        test_metal_guarded_tensor_alloc(MAX_B * out_row, 7, 9);
-    test_metal_guarded_tensor fused_up =
-        test_metal_guarded_tensor_alloc(MAX_B * out_row, 9, 11);
-    test_metal_guarded_tensor fused_mid =
-        test_metal_guarded_tensor_alloc(MAX_B * out_row, 11, 13);
-    test_metal_guarded_tensor batch_gate =
-        test_metal_guarded_tensor_alloc(MAX_B * out_row, 13, 15);
-    test_metal_guarded_tensor batch_up =
-        test_metal_guarded_tensor_alloc(MAX_B * out_row, 15, 17);
-    test_metal_guarded_tensor batch_mid =
-        test_metal_guarded_tensor_alloc(MAX_B * out_row, 17, 5);
-    test_metal_guarded_tensor lane_mid =
-        test_metal_guarded_tensor_alloc(MAX_B * out_row, 3, 19);
-    test_metal_guarded_tensor fused_batch_mid =
-        test_metal_guarded_tensor_alloc(MAX_B * out_row, 19, 3);
-    float *x_host = malloc((size_t)(MAX_B * x_row));
-    float *projection_host = malloc((size_t)(MAX_B * out_row));
-    TEST_ASSERT(x.view && fused_gate.view && fused_up.view && fused_mid.view &&
-                batch_gate.view && batch_up.view && batch_mid.view &&
-                lane_mid.view && fused_batch_mid.view && x_host && projection_host);
-    if (!x.view || !fused_gate.view || !fused_up.view || !fused_mid.view ||
-        !batch_gate.view || !batch_up.view || !batch_mid.view ||
-        !lane_mid.view || !fused_batch_mid.view || !x_host ||
-        !projection_host) goto done;
+    TEST_ASSERT(ds4_gpu_tensor_write(mix, 0, mix_host, mix_bytes) != 0);
+    TEST_ASSERT(ds4_gpu_tensor_write(residual, 0, residual_host, residual_bytes) != 0);
+    TEST_ASSERT(ds4_gpu_set_model_map(model_raw, model_alloc) != 0);
+    TEST_ASSERT(ds4_gpu_hc_split_weighted_sum_tensor(
+        ref_out, ref_split, mix, residual,
+        model_raw, model_alloc, scale_offset, base_offset,
+        n_embd, n_hc, sinkhorn_iters, hc_eps) != 0);
+    TEST_ASSERT(ds4_gpu_rms_norm_weight_rows_tensor(
+        ref_norm, ref_out, model_raw, model_alloc, norm_weight_offset,
+        n_embd, n_rows, norm_eps) != 0);
+    TEST_ASSERT(ds4_gpu_hc_split_weighted_sum_norm_tensor(
+        fused_out, fused_norm, fused_split, mix, residual,
+        model_raw, model_alloc, scale_offset, base_offset, norm_weight_offset,
+        n_embd, n_hc, sinkhorn_iters, hc_eps, norm_eps) != 0);
 
-    TEST_ASSERT(ds4_gpu_set_model_map(weights, weight_alloc) != 0);
-    ds4_gpu_set_quality(false);
-    ds4_gpu_tensor *x_short = ds4_gpu_tensor_view(
-        x.view, 0, 2u * x_row - sizeof(float));
-    ds4_gpu_tensor *mid_short = ds4_gpu_tensor_view(
-        fused_batch_mid.view, 0, 2u * out_row - sizeof(float));
-    TEST_ASSERT(x_short && mid_short);
-    if (x_short && mid_short) {
-#define TEST_SHARED_BATCH_REJECT(mid_, in_, out_, x_, lanes_, clamp_) \
-        TEST_ASSERT(ds4_gpu_shared_gate_up_swiglu_q8_0_decode_batch_tensor( \
-                        (mid_), weights, weight_alloc, gate_offset, up_offset, \
-                        (in_), (out_), (x_), (lanes_), (clamp_)) == 0)
-        TEST_SHARED_BATCH_REJECT(fused_batch_mid.view, in_dim, out_dim, x.view, 0, 7.0f);
-        TEST_SHARED_BATCH_REJECT(fused_batch_mid.view, in_dim, out_dim, x.view, 1, 7.0f);
-        TEST_SHARED_BATCH_REJECT(fused_batch_mid.view, in_dim, out_dim, x.view, 9, 7.0f);
-        TEST_SHARED_BATCH_REJECT(fused_batch_mid.view, in_dim - 1u, out_dim, x.view, 2, 7.0f);
-        TEST_SHARED_BATCH_REJECT(fused_batch_mid.view, 0, out_dim, x.view, 2, 7.0f);
-        TEST_SHARED_BATCH_REJECT(fused_batch_mid.view, in_dim, 0, x.view, 2, 7.0f);
-        TEST_SHARED_BATCH_REJECT(fused_batch_mid.view, in_dim, out_dim, x_short, 2, 7.0f);
-        TEST_SHARED_BATCH_REJECT(mid_short, in_dim, out_dim, x.view, 2, 7.0f);
-        TEST_SHARED_BATCH_REJECT(fused_batch_mid.view, in_dim, out_dim, x.view, 2, -1.0f);
-#undef TEST_SHARED_BATCH_REJECT
-    }
-    ds4_gpu_tensor_free(x_short);
-    ds4_gpu_tensor_free(mid_short);
+    TEST_ASSERT(ds4_gpu_tensor_read(ref_split, 0, ref_split_host, mix_bytes) != 0);
+    TEST_ASSERT(ds4_gpu_tensor_read(fused_split, 0, fused_split_host, mix_bytes) != 0);
+    TEST_ASSERT(ds4_gpu_tensor_read(ref_out, 0, ref_out_host, out_bytes) != 0);
+    TEST_ASSERT(ds4_gpu_tensor_read(fused_out, 0, fused_out_host, out_bytes) != 0);
+    TEST_ASSERT(ds4_gpu_tensor_read(ref_norm, 0, ref_norm_host, out_bytes) != 0);
+    TEST_ASSERT(ds4_gpu_tensor_read(fused_norm, 0, fused_norm_host, out_bytes) != 0);
 
-    bool saw_clamp_edge = false;
-    for (uint32_t clamp_case = 0;
-         clamp_case < sizeof(clamps) / sizeof(clamps[0]); clamp_case++) {
-      const float clamp = clamps[clamp_case];
-      for (uint32_t B = 2; B <= MAX_B; B++) {
-        for (uint32_t mode = 0; mode < 2; mode++) {
-            const uint32_t case_mode = mode + 2u * clamp_case;
-            for (uint32_t lane = 0; lane < B; lane++) {
-                const uint32_t source = mode ? 4u : lane * 11u + B;
-                for (uint32_t i = 0; i < in_dim; i++) {
-                    const int v = (int)((source * 37u + i * 17u +
-                                         (source ^ i) * 5u) % 109u) - 54;
-                    x_host[(uint64_t)lane * in_dim + i] = (float)v / 64.0f;
-                }
-            }
-            test_metal_guarded_tensor *all[] = {
-                &x, &fused_gate, &fused_up, &fused_mid, &batch_gate,
-                &batch_up, &batch_mid, &lane_mid, &fused_batch_mid,
-            };
-            for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
-                TEST_ASSERT(ds4_gpu_tensor_fill_f32(
-                                all[i]->base, guard,
-                                all[i]->total / sizeof(float)) != 0);
-            }
-            TEST_ASSERT(ds4_gpu_tensor_write(x.view, 0, x_host, B * x_row) != 0);
+    const test_float_compare_stats split_stats = test_compare_float_bits(
+        ref_split_host, fused_split_host, (size_t)(n_rows * mix_hc));
+    const test_float_compare_stats out_stats = test_compare_float_bits(
+        ref_out_host, fused_out_host, (size_t)n_rows * n_embd);
+    const test_float_compare_stats norm_stats = test_compare_float_bits(
+        ref_norm_host, fused_norm_host, (size_t)n_rows * n_embd);
+    fprintf(stderr,
+            "ds4-test: batch HC+RMSNorm exactness rows=%u "
+            "split=%zu/%llu max_ulp=%u max_abs=%g, "
+            "collapse=%zu/%llu max_ulp=%u max_abs=%g, "
+            "norm=%zu/%llu max_ulp=%u max_abs=%g\n",
+            n_rows,
+            split_stats.mismatch_count,
+            (unsigned long long)(n_rows * mix_hc),
+            split_stats.max_ulp,
+            split_stats.max_abs,
+            out_stats.mismatch_count,
+            (unsigned long long)((uint64_t)n_rows * n_embd),
+            out_stats.max_ulp,
+            out_stats.max_abs,
+            norm_stats.mismatch_count,
+            (unsigned long long)((uint64_t)n_rows * n_embd),
+            norm_stats.max_ulp,
+            norm_stats.max_abs);
+    TEST_ASSERT(split_stats.mismatch_count == 0);
+    TEST_ASSERT(out_stats.mismatch_count == 0);
+    TEST_ASSERT(norm_stats.mismatch_count == 0);
 
-            const int began = ds4_gpu_begin_commands();
-            TEST_ASSERT(began != 0);
-            if (began) {
-                for (uint32_t lane = 0; lane < B; lane++) {
-                    ds4_gpu_tensor *x_lane =
-                        ds4_gpu_tensor_view(x.view, lane * x_row, x_row);
-                    ds4_gpu_tensor *gate_lane = ds4_gpu_tensor_view(
-                        fused_gate.view, lane * out_row, out_row);
-                    ds4_gpu_tensor *up_lane = ds4_gpu_tensor_view(
-                        fused_up.view, lane * out_row, out_row);
-                    ds4_gpu_tensor *mid_lane = ds4_gpu_tensor_view(
-                        fused_mid.view, lane * out_row, out_row);
-                    TEST_ASSERT(x_lane && gate_lane && up_lane && mid_lane);
-                    if (x_lane && gate_lane && up_lane && mid_lane) {
-                        TEST_ASSERT(ds4_gpu_shared_gate_up_swiglu_q8_0_tensor(
-                                        gate_lane, up_lane, mid_lane,
-                                        weights, weight_alloc,
-                                        gate_offset, up_offset,
-                                        in_dim, out_dim, x_lane, clamp) != 0);
-                    }
-                    ds4_gpu_tensor_free(x_lane);
-                    ds4_gpu_tensor_free(gate_lane);
-                    ds4_gpu_tensor_free(up_lane);
-                    ds4_gpu_tensor_free(mid_lane);
-                }
-                TEST_ASSERT(ds4_gpu_shared_gate_up_swiglu_q8_0_decode_batch_tensor(
-                                fused_batch_mid.view,
-                                weights, weight_alloc,
-                                gate_offset, up_offset,
-                                in_dim, out_dim, x.view, B, clamp) != 0);
-                TEST_ASSERT(ds4_gpu_matmul_q8_0_decode_batch_tensor(
-                                batch_gate.view, weights, weight_alloc,
-                                gate_offset, in_dim, out_dim, x.view, B) != 0);
-                TEST_ASSERT(ds4_gpu_matmul_q8_0_decode_batch_tensor(
-                                batch_up.view, weights, weight_alloc,
-                                up_offset, in_dim, out_dim, x.view, B) != 0);
-                TEST_ASSERT(ds4_gpu_swiglu_tensor(
-                                batch_mid.view, batch_gate.view, batch_up.view,
-                                B * out_dim, clamp, 1.0f) != 0);
-                for (uint32_t lane = 0; lane < B; lane++) {
-                    ds4_gpu_tensor *gate_lane = ds4_gpu_tensor_view(
-                        batch_gate.view, lane * out_row, out_row);
-                    ds4_gpu_tensor *up_lane = ds4_gpu_tensor_view(
-                        batch_up.view, lane * out_row, out_row);
-                    ds4_gpu_tensor *mid_lane = ds4_gpu_tensor_view(
-                        lane_mid.view, lane * out_row, out_row);
-                    TEST_ASSERT(gate_lane && up_lane && mid_lane);
-                    if (gate_lane && up_lane && mid_lane) {
-                        TEST_ASSERT(ds4_gpu_swiglu_tensor(
-                                        mid_lane, gate_lane, up_lane,
-                                        out_dim, clamp, 1.0f) != 0);
-                    }
-                    ds4_gpu_tensor_free(gate_lane);
-                    ds4_gpu_tensor_free(up_lane);
-                    ds4_gpu_tensor_free(mid_lane);
-                }
-                TEST_ASSERT(ds4_gpu_end_commands() != 0);
-            }
-
-            test_metal_tensor_memcmp("shared gate", fused_gate.view,
-                                     batch_gate.view, B * out_row, B, case_mode);
-            test_metal_tensor_memcmp("shared up", fused_up.view,
-                                     batch_up.view, B * out_row, B, case_mode);
-            test_metal_tensor_memcmp("shared fused batch", fused_batch_mid.view,
-                                     fused_mid.view, B * out_row, B, case_mode);
-            test_metal_tensor_memcmp("shared SwiGLU batched", fused_mid.view,
-                                     batch_mid.view, B * out_row, B, case_mode);
-            test_metal_tensor_memcmp("shared SwiGLU lane", fused_mid.view,
-                                     lane_mid.view, B * out_row, B, case_mode);
-            if (clamp == 7.0f) {
-                TEST_ASSERT(ds4_gpu_tensor_read(
-                                batch_gate.view, 0, projection_host,
-                                B * out_row) != 0);
-                for (uint32_t i = 0; i < B * out_dim; i++) {
-                    if (projection_host[i] > clamp) saw_clamp_edge = true;
-                }
-                TEST_ASSERT(ds4_gpu_tensor_read(
-                                batch_up.view, 0, projection_host,
-                                B * out_row) != 0);
-                for (uint32_t i = 0; i < B * out_dim; i++) {
-                    if (projection_host[i] < -clamp ||
-                        projection_host[i] > clamp) saw_clamp_edge = true;
-                }
-            }
-            for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
-                test_metal_guarded_tensor_check(
-                    all[i], all[i] == &x ? B * x_row : B * out_row, guard);
-            }
-        }
-      }
-    }
-    TEST_ASSERT(saw_clamp_edge);
-
-    for (uint64_t i = 0; i < gate_offset; i++)
-        TEST_ASSERT(((uint8_t *)weights)[i] == 0xa5);
-    for (uint64_t i = gate_offset + weight_bytes; i < up_offset; i++)
-        TEST_ASSERT(((uint8_t *)weights)[i] == 0xa5);
-    for (uint64_t i = up_offset + weight_bytes; i < weight_alloc; i++)
-        TEST_ASSERT(((uint8_t *)weights)[i] == 0xa5);
-
-done:
-    free(x_host);
-    free(projection_host);
-    test_metal_guarded_tensor_free(&x);
-    test_metal_guarded_tensor_free(&fused_gate);
-    test_metal_guarded_tensor_free(&fused_up);
-    test_metal_guarded_tensor_free(&fused_mid);
-    test_metal_guarded_tensor_free(&batch_gate);
-    test_metal_guarded_tensor_free(&batch_up);
-    test_metal_guarded_tensor_free(&batch_mid);
-    test_metal_guarded_tensor_free(&lane_mid);
-    test_metal_guarded_tensor_free(&fused_batch_mid);
-    free(weights);
-}
-
-static void test_metal_shared_down_batch_hc_exact(void) {
-    enum { MAX_B = 8, N_HC = 4 };
-    const uint32_t in_dim = 2048;
-    const uint32_t n_embd = 67;
-    const float guard = -16180.25f;
-    const uint64_t weight_offset = 96;
-    const uint64_t row_bytes = (uint64_t)(in_dim / 32u) * 34u;
-    const uint64_t weight_bytes = (uint64_t)n_embd * row_bytes;
-    const uint64_t weight_alloc = test_round_up_u64(
-        weight_offset + weight_bytes + 96u, (uint64_t)getpagesize());
-    const uint64_t mid_row = (uint64_t)in_dim * sizeof(float);
-    const uint64_t out_row = (uint64_t)n_embd * sizeof(float);
-    const uint64_t hc_row = (uint64_t)N_HC * n_embd * sizeof(float);
-    const uint64_t split_row =
-        (uint64_t)(2 * N_HC + N_HC * N_HC) * sizeof(float);
-
-    void *weights = NULL;
-    TEST_ASSERT(posix_memalign(&weights, (size_t)getpagesize(),
-                               (size_t)weight_alloc) == 0);
-    if (!weights) return;
-    memset(weights, 0xa5, (size_t)weight_alloc);
-    test_fill_q8_0_weights((uint8_t *)weights + weight_offset, in_dim, n_embd);
-
-    test_metal_guarded_tensor mid =
-        test_metal_guarded_tensor_alloc(MAX_B * mid_row, 5, 7);
-    test_metal_guarded_tensor routed =
-        test_metal_guarded_tensor_alloc(MAX_B * out_row, 7, 9);
-    test_metal_guarded_tensor residual =
-        test_metal_guarded_tensor_alloc(MAX_B * hc_row, 9, 11);
-    test_metal_guarded_tensor split =
-        test_metal_guarded_tensor_alloc(MAX_B * split_row, 11, 13);
-    test_metal_guarded_tensor fused_shared =
-        test_metal_guarded_tensor_alloc(MAX_B * out_row, 13, 15);
-    test_metal_guarded_tensor batch_shared =
-        test_metal_guarded_tensor_alloc(MAX_B * out_row, 15, 17);
-    test_metal_guarded_tensor fused_hc =
-        test_metal_guarded_tensor_alloc(MAX_B * hc_row, 17, 5);
-    test_metal_guarded_tensor batch_hc =
-        test_metal_guarded_tensor_alloc(MAX_B * hc_row, 3, 19);
-    test_metal_guarded_tensor lane_hc =
-        test_metal_guarded_tensor_alloc(MAX_B * hc_row, 19, 3);
-    float *mid_host = malloc((size_t)(MAX_B * mid_row));
-    float *routed_host = malloc((size_t)(MAX_B * out_row));
-    float *residual_host = malloc((size_t)(MAX_B * hc_row));
-    float *split_host = malloc((size_t)(MAX_B * split_row));
-    TEST_ASSERT(mid.view && routed.view && residual.view && split.view &&
-                fused_shared.view && batch_shared.view && fused_hc.view &&
-                batch_hc.view && lane_hc.view && mid_host && routed_host &&
-                residual_host && split_host);
-    if (!mid.view || !routed.view || !residual.view || !split.view ||
-        !fused_shared.view || !batch_shared.view || !fused_hc.view ||
-        !batch_hc.view || !lane_hc.view || !mid_host || !routed_host ||
-        !residual_host || !split_host) goto done;
-
-    TEST_ASSERT(ds4_gpu_set_model_map(weights, weight_alloc) != 0);
-    ds4_gpu_set_quality(false);
-    for (uint32_t B = 2; B <= MAX_B; B++) {
-        for (uint32_t mode = 0; mode < 2; mode++) {
-            for (uint32_t lane = 0; lane < B; lane++) {
-                const uint32_t source = mode ? 6u : lane * 13u + B;
-                for (uint32_t i = 0; i < in_dim; i++) {
-                    const int v = (int)((source * 41u + i * 19u +
-                                         (source ^ i) * 7u) % 113u) - 56;
-                    mid_host[(uint64_t)lane * in_dim + i] = (float)v / 128.0f;
-                }
-                for (uint32_t d = 0; d < n_embd; d++) {
-                    const int v = (int)((source * 23u + d * 11u) % 79u) - 39;
-                    routed_host[(uint64_t)lane * n_embd + d] = (float)v / 88.0f;
-                }
-                for (uint32_t hc = 0; hc < N_HC; hc++) {
-                    for (uint32_t d = 0; d < n_embd; d++) {
-                        const int v = (int)((source * 29u + hc * 17u + d * 3u) % 83u) - 41;
-                        residual_host[((uint64_t)lane * N_HC + hc) * n_embd + d] =
-                            (float)v / 92.0f;
-                    }
-                }
-                float *lane_split = split_host +
-                    (uint64_t)lane * (2 * N_HC + N_HC * N_HC);
-                for (uint32_t hc = 0; hc < N_HC; hc++) {
-                    lane_split[hc] = (float)(hc + 1u) / 9.0f;
-                    lane_split[N_HC + hc] =
-                        (float)((int)((source + hc * 3u) % 17u) - 8) / 14.0f;
-                    for (uint32_t src = 0; src < N_HC; src++) {
-                        const int v = (int)((source * 7u + hc * 5u + src * 3u) % 29u) - 14;
-                        lane_split[2 * N_HC + hc * N_HC + src] =
-                            (float)v / 24.0f;
-                    }
-                }
-            }
-
-            test_metal_guarded_tensor *all[] = {
-                &mid, &routed, &residual, &split, &fused_shared,
-                &batch_shared, &fused_hc, &batch_hc, &lane_hc,
-            };
-            for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
-                TEST_ASSERT(ds4_gpu_tensor_fill_f32(
-                                all[i]->base, guard,
-                                all[i]->total / sizeof(float)) != 0);
-            }
-            TEST_ASSERT(ds4_gpu_tensor_write(mid.view, 0, mid_host, B * mid_row) != 0);
-            TEST_ASSERT(ds4_gpu_tensor_write(
-                            routed.view, 0, routed_host, B * out_row) != 0);
-            TEST_ASSERT(ds4_gpu_tensor_write(
-                            residual.view, 0, residual_host, B * hc_row) != 0);
-            TEST_ASSERT(ds4_gpu_tensor_write(
-                            split.view, 0, split_host, B * split_row) != 0);
-
-            ds4_gpu_tensor *batch_hc_used =
-                ds4_gpu_tensor_view(batch_hc.view, 0, B * hc_row);
-            TEST_ASSERT(batch_hc_used != NULL);
-            const int began = ds4_gpu_begin_commands();
-            TEST_ASSERT(began != 0);
-            if (began && batch_hc_used) {
-                for (uint32_t lane = 0; lane < B; lane++) {
-                    ds4_gpu_tensor *mid_lane = ds4_gpu_tensor_view(
-                        mid.view, lane * mid_row, mid_row);
-                    ds4_gpu_tensor *routed_lane = ds4_gpu_tensor_view(
-                        routed.view, lane * out_row, out_row);
-                    ds4_gpu_tensor *res_lane = ds4_gpu_tensor_view(
-                        residual.view, lane * hc_row, hc_row);
-                    ds4_gpu_tensor *split_lane = ds4_gpu_tensor_view(
-                        split.view, lane * split_row, split_row);
-                    ds4_gpu_tensor *shared_lane = ds4_gpu_tensor_view(
-                        fused_shared.view, lane * out_row, out_row);
-                    ds4_gpu_tensor *hc_lane = ds4_gpu_tensor_view(
-                        fused_hc.view, lane * hc_row, hc_row);
-                    TEST_ASSERT(mid_lane && routed_lane && res_lane &&
-                                split_lane && shared_lane && hc_lane);
-                    if (mid_lane && routed_lane && res_lane && split_lane &&
-                        shared_lane && hc_lane) {
-                        TEST_ASSERT(ds4_gpu_shared_down_hc_expand_q8_0_tensor(
-                                        hc_lane, shared_lane,
-                                        weights, weight_alloc, weight_offset,
-                                        in_dim, n_embd, mid_lane, routed_lane,
-                                        res_lane, split_lane,
-                                        n_embd, N_HC) != 0);
-                    }
-                    ds4_gpu_tensor_free(mid_lane);
-                    ds4_gpu_tensor_free(routed_lane);
-                    ds4_gpu_tensor_free(res_lane);
-                    ds4_gpu_tensor_free(split_lane);
-                    ds4_gpu_tensor_free(shared_lane);
-                    ds4_gpu_tensor_free(hc_lane);
-                }
-                TEST_ASSERT(ds4_gpu_matmul_q8_0_decode_batch_tensor(
-                                batch_shared.view, weights, weight_alloc,
-                                weight_offset, in_dim, n_embd, mid.view, B) != 0);
-                TEST_ASSERT(ds4_gpu_hc_expand_add_split_tensor(
-                                batch_hc_used, routed.view, batch_shared.view,
-                                residual.view, split.view, n_embd, N_HC) != 0);
-                for (uint32_t lane = 0; lane < B; lane++) {
-                    ds4_gpu_tensor *shared_lane = ds4_gpu_tensor_view(
-                        batch_shared.view, lane * out_row, out_row);
-                    ds4_gpu_tensor *routed_lane = ds4_gpu_tensor_view(
-                        routed.view, lane * out_row, out_row);
-                    ds4_gpu_tensor *res_lane = ds4_gpu_tensor_view(
-                        residual.view, lane * hc_row, hc_row);
-                    ds4_gpu_tensor *split_lane = ds4_gpu_tensor_view(
-                        split.view, lane * split_row, split_row);
-                    ds4_gpu_tensor *hc_lane = ds4_gpu_tensor_view(
-                        lane_hc.view, lane * hc_row, hc_row);
-                    TEST_ASSERT(shared_lane && routed_lane && res_lane &&
-                                split_lane && hc_lane);
-                    if (shared_lane && routed_lane && res_lane &&
-                        split_lane && hc_lane) {
-                        TEST_ASSERT(ds4_gpu_hc_expand_add_split_tensor(
-                                        hc_lane, routed_lane, shared_lane,
-                                        res_lane, split_lane,
-                                        n_embd, N_HC) != 0);
-                    }
-                    ds4_gpu_tensor_free(shared_lane);
-                    ds4_gpu_tensor_free(routed_lane);
-                    ds4_gpu_tensor_free(res_lane);
-                    ds4_gpu_tensor_free(split_lane);
-                    ds4_gpu_tensor_free(hc_lane);
-                }
-                TEST_ASSERT(ds4_gpu_end_commands() != 0);
-            }
-            ds4_gpu_tensor_free(batch_hc_used);
-
-            test_metal_tensor_memcmp("shared down", fused_shared.view,
-                                     batch_shared.view, B * out_row, B, mode);
-            test_metal_tensor_memcmp("shared down HC batched", fused_hc.view,
-                                     batch_hc.view, B * hc_row, B, mode);
-            test_metal_tensor_memcmp("shared down HC lane", fused_hc.view,
-                                     lane_hc.view, B * hc_row, B, mode);
-            test_metal_guarded_tensor_check(&mid, B * mid_row, guard);
-            test_metal_guarded_tensor_check(&routed, B * out_row, guard);
-            test_metal_guarded_tensor_check(&residual, B * hc_row, guard);
-            test_metal_guarded_tensor_check(&split, B * split_row, guard);
-            test_metal_guarded_tensor_check(&fused_shared, B * out_row, guard);
-            test_metal_guarded_tensor_check(&batch_shared, B * out_row, guard);
-            test_metal_guarded_tensor_check(&fused_hc, B * hc_row, guard);
-            test_metal_guarded_tensor_check(&batch_hc, B * hc_row, guard);
-            test_metal_guarded_tensor_check(&lane_hc, B * hc_row, guard);
-        }
-    }
-
-    for (uint64_t i = 0; i < weight_offset; i++)
-        TEST_ASSERT(((uint8_t *)weights)[i] == 0xa5);
-    for (uint64_t i = weight_offset + weight_bytes; i < weight_alloc; i++)
-        TEST_ASSERT(((uint8_t *)weights)[i] == 0xa5);
-
-done:
-    free(mid_host);
-    free(routed_host);
+    free(mix_host);
     free(residual_host);
-    free(split_host);
-    test_metal_guarded_tensor_free(&mid);
-    test_metal_guarded_tensor_free(&routed);
-    test_metal_guarded_tensor_free(&residual);
-    test_metal_guarded_tensor_free(&split);
-    test_metal_guarded_tensor_free(&fused_shared);
-    test_metal_guarded_tensor_free(&batch_shared);
-    test_metal_guarded_tensor_free(&fused_hc);
-    test_metal_guarded_tensor_free(&batch_hc);
-    test_metal_guarded_tensor_free(&lane_hc);
-    free(weights);
+    free(ref_split_host);
+    free(fused_split_host);
+    free(ref_out_host);
+    free(fused_out_host);
+    free(ref_norm_host);
+    free(fused_norm_host);
+    ds4_gpu_tensor_free(mix);
+    ds4_gpu_tensor_free(residual);
+    ds4_gpu_tensor_free(ref_split);
+    ds4_gpu_tensor_free(fused_split);
+    ds4_gpu_tensor_free(ref_out);
+    ds4_gpu_tensor_free(fused_out);
+    ds4_gpu_tensor_free(ref_norm);
+    ds4_gpu_tensor_free(fused_norm);
+    free(model_raw);
 }
 
-static void test_metal_attn_output_b_batch_hc_exact(void) {
-    enum { MAX_B = 8, N_HC = 4 };
-    const uint32_t in_dim = 2048;
-    const uint32_t n_embd = 67; /* exercises the output tail */
-    const uint64_t weight_offset = 64;
-    const float guard = -31415.75f;
-    const uint64_t row_bytes = (uint64_t)(in_dim / 32u) * 34u;
-    const uint64_t weight_bytes = (uint64_t)n_embd * row_bytes;
-    const uint64_t weight_alloc = test_round_up_u64(
-        weight_offset + weight_bytes + 64u, (uint64_t)getpagesize());
-    const uint64_t x_row = (uint64_t)in_dim * sizeof(float);
-    const uint64_t out_row = (uint64_t)n_embd * sizeof(float);
-    const uint64_t hc_row = (uint64_t)N_HC * n_embd * sizeof(float);
-    const uint64_t post_row = (uint64_t)N_HC * sizeof(float);
-    const uint64_t comb_row = (uint64_t)N_HC * N_HC * sizeof(float);
-    const uint64_t split_row = (uint64_t)(2 * N_HC + N_HC * N_HC) * sizeof(float);
+static void test_metal_output_hc_weights4_exact(void) {
+    const uint32_t n_hc = 4;
+    const float eps = 1.0e-6f;
+    const uint64_t page = (uint64_t)getpagesize();
+    const uint64_t scale_offset = 0;
+    const uint64_t base_offset = page;
+    const uint64_t model_alloc = 2u * page;
+    const uint64_t bytes = n_hc * sizeof(float);
+    const char *require_env = "DS4_METAL_REQUIRE_OUTPUT_HC_WEIGHTS4";
+    char *saved_require = test_save_env(require_env);
 
-    void *weights = NULL;
-    TEST_ASSERT(posix_memalign(&weights, (size_t)getpagesize(),
-                               (size_t)weight_alloc) == 0);
-    if (!weights) return;
-    memset(weights, 0xa5, (size_t)weight_alloc);
-    test_fill_q8_0_weights((uint8_t *)weights + weight_offset, in_dim, n_embd);
+    void *model_raw = NULL;
+    TEST_ASSERT(posix_memalign(
+                    &model_raw, (size_t)page, (size_t)model_alloc) == 0);
+    ds4_gpu_tensor *pre = ds4_gpu_tensor_alloc(bytes);
+    ds4_gpu_tensor *reference = ds4_gpu_tensor_alloc(bytes);
+    ds4_gpu_tensor *candidate = ds4_gpu_tensor_alloc(bytes);
+    TEST_ASSERT(model_raw != NULL);
+    TEST_ASSERT(pre != NULL);
+    TEST_ASSERT(reference != NULL);
+    TEST_ASSERT(candidate != NULL);
 
-    test_metal_guarded_tensor x =
-        test_metal_guarded_tensor_alloc(MAX_B * x_row, 5, 7);
-    test_metal_guarded_tensor residual =
-        test_metal_guarded_tensor_alloc(MAX_B * hc_row, 9, 11);
-    test_metal_guarded_tensor post =
-        test_metal_guarded_tensor_alloc(MAX_B * post_row, 3, 13);
-    test_metal_guarded_tensor comb =
-        test_metal_guarded_tensor_alloc(MAX_B * comb_row, 15, 5);
-    test_metal_guarded_tensor split =
-        test_metal_guarded_tensor_alloc(MAX_B * split_row, 7, 9);
-    test_metal_guarded_tensor batch_attn =
-        test_metal_guarded_tensor_alloc(MAX_B * out_row, 11, 15);
-    test_metal_guarded_tensor batch_hc =
-        test_metal_guarded_tensor_alloc(MAX_B * hc_row, 13, 3);
-    test_metal_guarded_tensor fused_attn =
-        test_metal_guarded_tensor_alloc(MAX_B * out_row, 17, 7);
-    test_metal_guarded_tensor fused_hc =
-        test_metal_guarded_tensor_alloc(MAX_B * hc_row, 5, 17);
-    if (!x.view || !residual.view || !post.view || !comb.view || !split.view ||
-        !batch_attn.view || !batch_hc.view || !fused_attn.view || !fused_hc.view) {
-        goto done;
+    size_t total_mismatch = 0;
+    uint32_t max_ulp = 0;
+    const bool allocated = model_raw && pre && reference && candidate;
+    if (allocated) {
+        memset(model_raw, 0, (size_t)model_alloc);
+        float *scale = (float *)((uint8_t *)model_raw + scale_offset);
+        float *base = (float *)((uint8_t *)model_raw + base_offset);
+
+        for (uint32_t ci = 0; ci < 4; ci++) {
+            float pre_host[4];
+            float ref_host[4];
+            float candidate_host[4];
+            for (uint32_t i = 0; i < 4; i++) {
+                pre_host[i] =
+                    ((float)((int)(ci * 17u + i * 11u) - 23)) / 8.0f;
+                base[i] =
+                    ((float)((int)(ci * 13u + i * 7u) - 19)) / 16.0f;
+            }
+            scale[0] = 0.62500012f + (float)ci * 0.125f;
+
+            if (ci == 1) {
+                /* The first lane distinguishes the required two-rounding
+                 * sequence from an illegally contracted multiply-add. */
+                const uint32_t pre_bits = 0x4620a541u;
+                const uint32_t scale_bits = 0x462483bau;
+                const uint32_t base_bits = 0xccce790eu;
+                memcpy(&pre_host[0], &pre_bits, sizeof(pre_bits));
+                memcpy(&scale[0], &scale_bits, sizeof(scale_bits));
+                memcpy(&base[0], &base_bits, sizeof(base_bits));
+            } else if (ci == 2) {
+                const uint32_t pre_bits[4] = {
+                    0x00000000u, 0x80000000u,
+                    0x00000001u, 0x80000001u,
+                };
+                const uint32_t base_bits[4] = {
+                    0x80000000u, 0x00000000u,
+                    0x00800000u, 0x80800000u,
+                };
+                for (uint32_t i = 0; i < 4; i++) {
+                    memcpy(&pre_host[i], &pre_bits[i], sizeof(uint32_t));
+                    memcpy(&base[i], &base_bits[i], sizeof(uint32_t));
+                }
+                scale[0] = -1.00000012f;
+            } else if (ci == 3) {
+                pre_host[0] = 100.0f;
+                pre_host[1] = -100.0f;
+                pre_host[2] = 88.0f;
+                pre_host[3] = -88.0f;
+                scale[0] = 1.0f;
+                for (uint32_t i = 0; i < 4; i++) base[i] = 0.0f;
+            }
+
+            memset(ref_host, 0xa5, sizeof(ref_host));
+            memset(candidate_host, 0xa5, sizeof(candidate_host));
+            TEST_ASSERT(ds4_gpu_tensor_write(pre, 0, pre_host, bytes) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_write(
+                            reference, 0, ref_host, bytes) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_write(
+                            candidate, 0, candidate_host, bytes) != 0);
+            TEST_ASSERT(ds4_gpu_set_model_map(model_raw, model_alloc) != 0);
+            TEST_ASSERT(unsetenv(require_env) == 0);
+            ds4_gpu_test_set_flags(0);
+            ds4_gpu_set_quality(true);
+            TEST_ASSERT(ds4_gpu_output_hc_weights_tensor(
+                            reference, pre, model_raw, model_alloc,
+                            scale_offset, base_offset, n_hc, eps) != 0);
+
+            ds4_gpu_set_quality(false);
+            ds4_gpu_test_set_flags(DS4_GPU_TEST_OUTPUT_HC_WEIGHTS4);
+            TEST_ASSERT(setenv(require_env, "1", 1) == 0);
+            TEST_ASSERT(ds4_gpu_output_hc_weights_tensor(
+                            candidate, pre, model_raw, model_alloc,
+                            scale_offset, base_offset, n_hc, eps) != 0);
+
+            TEST_ASSERT(ds4_gpu_tensor_read(
+                            reference, 0, ref_host, bytes) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_read(
+                            candidate, 0, candidate_host, bytes) != 0);
+            const test_float_compare_stats stats =
+                test_compare_float_bits(ref_host, candidate_host, n_hc);
+            fprintf(stderr,
+                    "ds4-test: output HC weights4 exact case=%u "
+                    "mismatch=%zu/%u max_ulp=%u max_abs=%g\n",
+                    ci, stats.mismatch_count, n_hc,
+                    stats.max_ulp, stats.max_abs);
+            TEST_ASSERT(stats.mismatch_count == 0);
+            total_mismatch += stats.mismatch_count;
+            if (stats.max_ulp > max_ulp) max_ulp = stats.max_ulp;
+        }
+
+        /* Quality mode prevents strict selection of the fast path. */
+        TEST_ASSERT(setenv(require_env, "1", 1) == 0);
+        ds4_gpu_set_quality(true);
+        TEST_ASSERT(ds4_gpu_output_hc_weights_tensor(
+                        candidate, pre, model_raw, model_alloc,
+                        scale_offset, base_offset, n_hc, eps) == 0);
+        ds4_gpu_set_quality(false);
+        ds4_gpu_test_set_flags(0);
     }
 
-    float *x_host = malloc((size_t)(MAX_B * x_row));
-    float *residual_host = malloc((size_t)(MAX_B * hc_row));
-    float *post_host = malloc((size_t)(MAX_B * post_row));
-    float *comb_host = malloc((size_t)(MAX_B * comb_row));
-    float *split_host = malloc((size_t)(MAX_B * split_row));
-    float *batch_attn_host = malloc((size_t)(MAX_B * out_row));
-    float *fused_attn_host = malloc((size_t)(MAX_B * out_row));
-    float *batch_hc_host = malloc((size_t)(MAX_B * hc_row));
-    float *fused_hc_host = malloc((size_t)(MAX_B * hc_row));
-    TEST_ASSERT(x_host && residual_host && post_host && comb_host && split_host &&
-                batch_attn_host && fused_attn_host && batch_hc_host && fused_hc_host);
-    if (!x_host || !residual_host || !post_host || !comb_host || !split_host ||
-        !batch_attn_host || !fused_attn_host || !batch_hc_host || !fused_hc_host) {
-        free(x_host); free(residual_host); free(post_host); free(comb_host);
-        free(split_host); free(batch_attn_host); free(fused_attn_host);
-        free(batch_hc_host); free(fused_hc_host);
-        goto done;
+    test_restore_env(require_env, saved_require);
+    fprintf(stderr,
+            "ds4-test: output HC weights4 total mismatch=%zu/16 max_ulp=%u\n",
+            total_mismatch, max_ulp);
+    TEST_ASSERT(total_mismatch == 0);
+    TEST_ASSERT(max_ulp == 0);
+
+    ds4_gpu_tensor_free(candidate);
+    ds4_gpu_tensor_free(reference);
+    ds4_gpu_tensor_free(pre);
+    free(model_raw);
+}
+
+static void test_metal_hc_rms_scale_project_f16_exact_shape(
+        uint32_t in_dim,
+        uint32_t seed) {
+    const uint32_t out_dim = 24;
+    /* One full 32-row matmul tile plus a tail row covers both load paths. */
+    const uint32_t n_rows = 33;
+    const float eps = 1.0e-6f;
+    const uint64_t page = (uint64_t)getpagesize();
+    const uint64_t weight_offset = page;
+    const uint64_t weight_bytes =
+        (uint64_t)in_dim * out_dim * sizeof(uint16_t);
+    const uint64_t model_alloc = test_round_up_u64(
+        weight_offset + weight_bytes, page);
+    const uint64_t x_count = (uint64_t)in_dim * n_rows;
+    const uint64_t out_count = (uint64_t)out_dim * n_rows;
+    const uint64_t x_bytes = x_count * sizeof(float);
+    const uint64_t out_bytes = out_count * sizeof(float);
+    const uint64_t scale_bytes = (uint64_t)n_rows * sizeof(float);
+
+    void *model_raw = NULL;
+    TEST_ASSERT(posix_memalign(
+                    &model_raw, (size_t)page, (size_t)model_alloc) == 0);
+    ds4_gpu_tensor *x = ds4_gpu_tensor_alloc(x_bytes);
+    ds4_gpu_tensor *ref_norm = ds4_gpu_tensor_alloc(x_bytes);
+    ds4_gpu_tensor *ref_out = ds4_gpu_tensor_alloc(out_bytes);
+    ds4_gpu_tensor *scaled_out = ds4_gpu_tensor_alloc(out_bytes);
+    /* Deliberately too small for the full-RMS fallback. */
+    ds4_gpu_tensor *scale_scratch = ds4_gpu_tensor_alloc(scale_bytes);
+    float *x_host = malloc((size_t)x_bytes);
+    float *ref_norm_host = malloc((size_t)x_bytes);
+    float *ref_out_host = malloc((size_t)out_bytes);
+    float *scaled_out_host = malloc((size_t)out_bytes);
+    float *scale_host = malloc((size_t)scale_bytes);
+    float *expected_scale = malloc((size_t)scale_bytes);
+
+    TEST_ASSERT(model_raw != NULL);
+    TEST_ASSERT(x != NULL);
+    TEST_ASSERT(ref_norm != NULL);
+    TEST_ASSERT(ref_out != NULL);
+    TEST_ASSERT(scaled_out != NULL);
+    TEST_ASSERT(scale_scratch != NULL);
+    TEST_ASSERT(x_host != NULL);
+    TEST_ASSERT(ref_norm_host != NULL);
+    TEST_ASSERT(ref_out_host != NULL);
+    TEST_ASSERT(scaled_out_host != NULL);
+    TEST_ASSERT(scale_host != NULL);
+    TEST_ASSERT(expected_scale != NULL);
+
+    const bool allocated = model_raw && x && ref_norm && ref_out &&
+        scaled_out && scale_scratch && x_host && ref_norm_host &&
+        ref_out_host && scaled_out_host && scale_host && expected_scale;
+    test_float_compare_stats scale_stats = {0};
+    test_float_compare_stats out_stats = {0};
+    if (allocated) {
+        memset(model_raw, 0, (size_t)model_alloc);
+        uint16_t *weights = (uint16_t *)((uint8_t *)model_raw + weight_offset);
+        for (uint32_t o = 0; o < out_dim; o++) {
+            for (uint32_t i = 0; i < in_dim; i++) {
+                const uint32_t key = i * 37u + o * 1009u + seed * 53u +
+                    ((i >> 4u) ^ (o * 17u));
+                uint16_t bits;
+                if (key % 257u == 0u) {
+                    bits = (key & 1u) ? 0x8000u : 0x0000u;
+                } else if (key % 263u == 0u) {
+                    bits = (key & 1u) ? 0x8001u : 0x0001u;
+                } else if (key % 269u == 0u) {
+                    bits = (key & 1u) ? 0x8400u : 0x0400u;
+                } else {
+                    const int value = (int)(key % 127u) - 63;
+                    bits = test_float_to_f16((float)value / 128.0f);
+                }
+                weights[(uint64_t)o * in_dim + i] = bits;
+            }
+        }
+
+        static const uint32_t rounding_bits[] = {
+            0x3f800fffu, 0x3f801000u, 0x3f801001u,
+            0x3f802fffu, 0x3f803000u, 0x3f803001u,
+            0xbf800fffu, 0xbf801000u, 0xbf801001u,
+            0x3eaaaaabu, 0xbeaaaaabu,
+        };
+        static const int sentinel_exp[] = { -2, -10, 0, -4, -6, -1 };
+        for (uint32_t row = 0; row < n_rows; row++) {
+            for (uint32_t i = 0; i < in_dim; i++) {
+                const uint32_t key = i * 131u + row * 977u + seed * 71u +
+                    ((i >> 3u) ^ (row * 29u));
+                const float sign = (key & 1u) ? -1.0f : 1.0f;
+                float value;
+                switch (row % 6u) {
+                    case 0:
+                        value = (float)((int)(key % 4093u) - 2046) / 512.0f;
+                        break;
+                    case 1:
+                        value = sign * ldexpf(
+                            (float)(1u + (key & 7u)) / 8.0f, -19);
+                        break;
+                    case 2:
+                        value = i % 257u == row % 257u
+                            ? sign * (16.0f + (float)(key & 7u))
+                            : sign * (float)(1u + (key & 31u)) / 8192.0f;
+                        break;
+                    case 3: {
+                        const uint32_t bits = rounding_bits[
+                            key % (sizeof(rounding_bits) /
+                                   sizeof(rounding_bits[0]))];
+                        memcpy(&value, &bits, sizeof(value));
+                        break;
+                    }
+                    case 4:
+                        if ((key & 7u) == 0u) {
+                            const uint32_t bits = (key & 8u) ? 0x80000000u : 0u;
+                            memcpy(&value, &bits, sizeof(value));
+                        } else {
+                            value = sign * ldexpf(
+                                1.0f + (float)(key & 3u) * 0.25f,
+                                (int)((key >> 4u) % 14u) - 10);
+                        }
+                        break;
+                    default:
+                        value = sign * (float)(1u + (key % 251u)) / 256.0f;
+                        break;
+                }
+                x_host[(uint64_t)row * in_dim + i] = value;
+            }
+            x_host[(uint64_t)row * in_dim] =
+                ldexpf(1.0f, sentinel_exp[row % 6u]);
+        }
+
+        for (uint64_t i = 0; i < out_count; i++) {
+            const uint32_t bits = 0x7fc01000u + (uint32_t)(i & 0xfffu);
+            memcpy(scaled_out_host + i, &bits, sizeof(bits));
+        }
+        for (uint32_t row = 0; row < n_rows; row++) {
+            const uint32_t bits = 0x7fc02000u + row;
+            memcpy(scale_host + row, &bits, sizeof(bits));
+        }
+
+        TEST_ASSERT(ds4_gpu_tensor_write(x, 0, x_host, x_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(
+                        scaled_out, 0, scaled_out_host, out_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_write(
+                        scale_scratch, 0, scale_host, scale_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_set_model_map(model_raw, model_alloc) != 0);
+        ds4_gpu_set_quality(false);
+
+        int ref_begun = ds4_gpu_begin_commands();
+        int ref_ok = ref_begun;
+        if (ref_ok) ref_ok = ds4_gpu_rms_norm_plain_rows_tensor(
+            ref_norm, x, in_dim, n_rows, eps);
+        if (ref_ok) ref_ok = ds4_gpu_matmul_f16_tensor(
+            ref_out, model_raw, model_alloc, weight_offset,
+            in_dim, out_dim, ref_norm, n_rows);
+        const int ref_end = ref_begun ? ds4_gpu_end_commands() : 0;
+        TEST_ASSERT(ref_ok != 0);
+        TEST_ASSERT(ref_end != 0);
+
+        int scaled_begun = ds4_gpu_begin_commands();
+        int scaled_ok = scaled_begun;
+        if (scaled_ok) scaled_ok = ds4_gpu_hc_rms_scale_project_f16_tensor(
+            scaled_out, scale_scratch, model_raw, model_alloc, weight_offset,
+            in_dim, out_dim, x, n_rows, eps);
+        const int scaled_end = scaled_begun ? ds4_gpu_end_commands() : 0;
+        TEST_ASSERT(scaled_ok != 0);
+        TEST_ASSERT(scaled_end != 0);
+
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        ref_norm, 0, ref_norm_host, x_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        ref_out, 0, ref_out_host, out_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        scaled_out, 0, scaled_out_host, out_bytes) != 0);
+        TEST_ASSERT(ds4_gpu_tensor_read(
+                        scale_scratch, 0, scale_host, scale_bytes) != 0);
+
+        for (uint32_t row = 0; row < n_rows; row++) {
+            expected_scale[row] = ldexpf(
+                ref_norm_host[(uint64_t)row * in_dim],
+                -sentinel_exp[row % 6u]);
+            TEST_ASSERT(isfinite(expected_scale[row]));
+            TEST_ASSERT(isfinite(scale_host[row]));
+        }
+        scale_stats = test_compare_float_bits(
+            expected_scale, scale_host, n_rows);
+        out_stats = test_compare_float_bits(
+            ref_out_host, scaled_out_host, (size_t)out_count);
     }
 
-    TEST_ASSERT(ds4_gpu_set_model_map(weights, weight_alloc) != 0);
-    ds4_gpu_set_quality(false);
-    for (uint32_t B = 2; B <= MAX_B; B++) {
-        for (uint32_t mode = 0; mode < 2; mode++) {
-            for (uint32_t lane = 0; lane < B; lane++) {
-                const uint32_t source = mode ? 3u : lane * 7u + B;
-                for (uint32_t i = 0; i < in_dim; i++) {
-                    const int v = (int)((source * 31u + i * 13u +
-                                         (source ^ i) * 3u) % 101u) - 50;
-                    x_host[(uint64_t)lane * in_dim + i] = (float)v / 112.0f;
+    fprintf(stderr,
+            "ds4-test: HC RMS scale F16 projection exact K=%u rows=%u "
+            "scale=%zu/%u max_ulp=%u projection=%zu/%llu max_ulp=%u\n",
+            in_dim, n_rows,
+            scale_stats.mismatch_count, n_rows, scale_stats.max_ulp,
+            out_stats.mismatch_count, (unsigned long long)out_count,
+            out_stats.max_ulp);
+    TEST_ASSERT(scale_stats.mismatch_count == 0);
+    TEST_ASSERT(scale_stats.max_ulp == 0);
+    TEST_ASSERT(out_stats.mismatch_count == 0);
+    TEST_ASSERT(out_stats.max_ulp == 0);
+
+    free(expected_scale);
+    free(scale_host);
+    free(scaled_out_host);
+    free(ref_out_host);
+    free(ref_norm_host);
+    free(x_host);
+    ds4_gpu_tensor_free(scale_scratch);
+    ds4_gpu_tensor_free(scaled_out);
+    ds4_gpu_tensor_free(ref_out);
+    ds4_gpu_tensor_free(ref_norm);
+    ds4_gpu_tensor_free(x);
+    free(model_raw);
+}
+
+static void test_metal_hc_rms_scale_project_f16_exact(void) {
+    const char *disable_env = "DS4_METAL_DISABLE_HC_RMS_SCALE_PROJ";
+    char *saved_disable = test_save_env(disable_env);
+
+    TEST_ASSERT(unsetenv(disable_env) == 0);
+    ds4_gpu_test_set_flags(DS4_GPU_TEST_HC_RMS_SCALE_PROJ);
+    test_metal_hc_rms_scale_project_f16_exact_shape(16384u, 59u);
+    test_metal_hc_rms_scale_project_f16_exact_shape(28672u, 61u);
+    ds4_gpu_test_set_flags(0);
+
+    test_restore_env(disable_env, saved_disable);
+}
+
+static void test_metal_router_simd_finalize_exact(void) {
+    typedef struct {
+        const char *name;
+        bool has_bias;
+        uint32_t pattern;
+    } router_case;
+    static const router_case cases[] = {
+        { "unique", false, 0 },
+        { "bias", true, 0 },
+        { "top6-ties", false, 1 },
+        { "signed-zero-extremes", false, 2 },
+        { "clamp-underflow", false, 3 },
+        { "sum-rounding", true, 4 },
+    };
+    const uint32_t n_expert = 256;
+    const uint32_t n_used = 6;
+    const uint32_t modes = 4;
+    const uint64_t probs_bytes = (uint64_t)n_expert * sizeof(float);
+    const uint64_t selected_bytes = (uint64_t)n_used * sizeof(int32_t);
+    const uint64_t weights_bytes = (uint64_t)n_used * sizeof(float);
+    const uint64_t page = (uint64_t)getpagesize();
+    const char *disable_env =
+        "DS4_METAL_DISABLE_PRE_M5_ROUTER_SIMD_FINALIZE";
+    const char *weights_disable_env =
+        "DS4_METAL_DISABLE_PRE_M5_ROUTER_SIMD_WEIGHTS_FUSION";
+    const char *transform_finalize_disable_env =
+        "DS4_METAL_DISABLE_PRE_M5_ROUTER_TRANSFORM_FINALIZE_FUSION";
+    const char *select_disable_env =
+        "DS4_METAL_DISABLE_ROUTER_SELECT_FUSION";
+
+    void *model_raw = NULL;
+    TEST_ASSERT(posix_memalign(&model_raw, (size_t)page, (size_t)page) == 0);
+    ds4_gpu_tensor *logits = ds4_gpu_tensor_alloc(probs_bytes);
+    ds4_gpu_tensor *ref_selected = ds4_gpu_tensor_alloc(selected_bytes);
+    ds4_gpu_tensor *simd_selected = ds4_gpu_tensor_alloc(selected_bytes);
+    ds4_gpu_tensor *ref_weights = ds4_gpu_tensor_alloc(weights_bytes);
+    ds4_gpu_tensor *simd_weights = ds4_gpu_tensor_alloc(weights_bytes);
+    ds4_gpu_tensor *ref_probs = ds4_gpu_tensor_alloc(probs_bytes);
+    ds4_gpu_tensor *simd_probs = ds4_gpu_tensor_alloc(probs_bytes);
+    float *logits_host = malloc((size_t)probs_bytes);
+    float *ref_probs_host = malloc((size_t)probs_bytes);
+    float *simd_probs_host = malloc((size_t)probs_bytes);
+    int32_t ref_selected_host[6];
+    int32_t simd_selected_host[6];
+    int32_t unique_selected_host[6];
+    float ref_weights_host[6];
+    float simd_weights_host[6];
+    TEST_ASSERT(model_raw != NULL);
+    TEST_ASSERT(logits != NULL);
+    TEST_ASSERT(ref_selected != NULL);
+    TEST_ASSERT(simd_selected != NULL);
+    TEST_ASSERT(ref_weights != NULL);
+    TEST_ASSERT(simd_weights != NULL);
+    TEST_ASSERT(ref_probs != NULL);
+    TEST_ASSERT(simd_probs != NULL);
+    TEST_ASSERT(logits_host != NULL);
+    TEST_ASSERT(ref_probs_host != NULL);
+    TEST_ASSERT(simd_probs_host != NULL);
+
+    char *saved_disable = test_save_env(disable_env);
+    char *saved_weights_disable = test_save_env(weights_disable_env);
+    char *saved_transform_finalize_disable =
+        test_save_env(transform_finalize_disable_env);
+    char *saved_select_disable = test_save_env(select_disable_env);
+    size_t total_selected_mismatch = 0;
+    size_t total_weights_mismatch = 0;
+    size_t total_probs_mismatch = 0;
+    const bool allocated = model_raw && logits && ref_selected &&
+        simd_selected && ref_weights && simd_weights && ref_probs &&
+        simd_probs && logits_host && ref_probs_host && simd_probs_host;
+    if (allocated) {
+        memset(model_raw, 0, (size_t)page);
+        float *bias = model_raw;
+        for (uint32_t i = 0; i < n_used; i++) {
+            bias[200u + i] = 16.0f - (float)i;
+        }
+        TEST_ASSERT(ds4_gpu_set_model_map(model_raw, page) != 0);
+        ds4_gpu_set_quality(false);
+        TEST_ASSERT(setenv(transform_finalize_disable_env, "1", 1) == 0);
+        TEST_ASSERT(unsetenv(select_disable_env) == 0);
+
+        for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+            const router_case *c = &cases[ci];
+            for (uint32_t i = 0; i < n_expert; i++) {
+                const int value =
+                    (int)((i * 47u + (i ^ (i >> 3u)) * 13u) % 257u) - 128;
+                logits_host[i] = (float)value / 32.0f;
+            }
+            if (c->pattern == 1) {
+                static const uint32_t tied[] = {
+                    7u, 19u, 43u, 71u, 103u, 149u, 211u, 239u,
+                };
+                for (uint32_t i = 0; i < n_expert; i++) {
+                    logits_host[i] = -7.0f - (float)(i % 17u) / 64.0f;
                 }
-                for (uint32_t hc = 0; hc < N_HC; hc++) {
-                    post_host[(uint64_t)lane * N_HC + hc] =
-                        (float)((int)((source + 2u) * (hc + 3u) % 19u) - 9) / 16.0f;
-                    for (uint32_t d = 0; d < n_embd; d++) {
-                        const int v = (int)((source * 17u + hc * 11u + d * 5u) % 73u) - 36;
-                        residual_host[((uint64_t)lane * N_HC + hc) * n_embd + d] =
-                            (float)v / 80.0f;
+                for (size_t i = 0; i < sizeof(tied) / sizeof(tied[0]); i++) {
+                    logits_host[tied[i]] = 1.0f;
+                }
+            } else if (c->pattern == 2) {
+                for (uint32_t i = 0; i < n_expert; i++) {
+                    const uint32_t zero_bits = (i & 1u) ? 0x80000000u : 0u;
+                    memcpy(&logits_host[i], &zero_bits, sizeof(zero_bits));
+                }
+                logits_host[3] = 80.0f;
+                logits_host[17] = 40.0f;
+                logits_host[61] = 20.0f;
+                logits_host[127] = -20.0f;
+                logits_host[193] = -40.0f;
+                logits_host[251] = -80.0f;
+            } else if (c->pattern == 3) {
+                for (uint32_t i = 0; i < n_expert; i++) {
+                    logits_host[i] = -30.0f - (float)(i % 11u);
+                }
+            } else if (c->pattern == 4) {
+                static const float rounding_logits[6] = {
+                    -0.6356699467f,
+                    -0.8182631135f,
+                    -2.7906901836f,
+                    -3.4414808750f,
+                    -3.4991359711f,
+                    -3.1251864433f,
+                };
+                for (uint32_t i = 0; i < n_expert; i++) {
+                    logits_host[i] = -20.0f;
+                }
+                for (uint32_t i = 0; i < n_used; i++) {
+                    logits_host[200u + i] = rounding_logits[i];
+                }
+            }
+            TEST_ASSERT(ds4_gpu_tensor_write(
+                logits, 0, logits_host, probs_bytes) != 0);
+
+            TEST_ASSERT(setenv(disable_env, "1", 1) == 0);
+            TEST_ASSERT(ds4_gpu_router_select_tensor(
+                ref_selected, ref_weights, ref_probs,
+                model_raw, page, 0, 0, 1, 0,
+                n_expert, n_used, 1.5f, 1, 0,
+                c->has_bias, false, logits) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_read(
+                ref_selected, 0, ref_selected_host, selected_bytes) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_read(
+                ref_weights, 0, ref_weights_host, weights_bytes) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_read(
+                ref_probs, 0, ref_probs_host, probs_bytes) != 0);
+
+            if (ci == 0) {
+                memcpy(unique_selected_host,
+                       ref_selected_host,
+                       sizeof(unique_selected_host));
+            } else if (c->has_bias) {
+                TEST_ASSERT(memcmp(unique_selected_host,
+                                   ref_selected_host,
+                                   sizeof(unique_selected_host)) != 0);
+            }
+
+            TEST_ASSERT(unsetenv(disable_env) == 0);
+            for (uint32_t mode = 0; mode < modes; mode++) {
+                const bool fused_weights = mode != 0;
+                const bool fused_transform = mode >= 2;
+                if (fused_weights) {
+                    TEST_ASSERT(unsetenv(weights_disable_env) == 0);
+                } else {
+                    TEST_ASSERT(setenv(weights_disable_env, "1", 1) == 0);
+                }
+                if (fused_transform) {
+                    TEST_ASSERT(unsetenv(transform_finalize_disable_env) == 0);
+                } else {
+                    TEST_ASSERT(setenv(
+                        transform_finalize_disable_env, "1", 1) == 0);
+                }
+                for (uint32_t i = 0; i < n_expert; i++) {
+                    const uint32_t poison_bits = 0x7fc00001u + i;
+                    memcpy(&simd_probs_host[i],
+                           &poison_bits,
+                           sizeof(poison_bits));
+                }
+                TEST_ASSERT(ds4_gpu_tensor_write(
+                    simd_probs, 0, simd_probs_host, probs_bytes) != 0);
+                TEST_ASSERT(ds4_gpu_router_select_tensor(
+                    simd_selected, simd_weights, simd_probs,
+                    model_raw, page, 0, 0, 1, 0,
+                    n_expert, n_used, 1.5f, 1, 0,
+                    c->has_bias, false, logits) != 0);
+                TEST_ASSERT(ds4_gpu_tensor_read(
+                    simd_selected, 0, simd_selected_host,
+                    selected_bytes) != 0);
+                TEST_ASSERT(ds4_gpu_tensor_read(
+                    simd_weights, 0, simd_weights_host,
+                    weights_bytes) != 0);
+                TEST_ASSERT(ds4_gpu_tensor_read(
+                    simd_probs, 0, simd_probs_host, probs_bytes) != 0);
+
+                size_t selected_mismatch = 0;
+                for (uint32_t i = 0; i < n_used; i++) {
+                    if (ref_selected_host[i] != simd_selected_host[i]) {
+                        selected_mismatch++;
                     }
-                    for (uint32_t src = 0; src < N_HC; src++) {
-                        const int v = (int)((source * 5u + hc * 7u + src * 3u) % 23u) - 11;
-                        comb_host[((uint64_t)lane * N_HC + hc) * N_HC + src] =
-                            (float)v / 20.0f;
-                    }
                 }
-                float *lane_split = split_host +
-                    (uint64_t)lane * (2 * N_HC + N_HC * N_HC);
-                for (uint32_t hc = 0; hc < N_HC; hc++) {
-                    lane_split[hc] = (float)(hc + 1u) / 8.0f; /* pre: unused here */
-                    lane_split[N_HC + hc] =
-                        post_host[(uint64_t)lane * N_HC + hc];
-                }
-                memcpy(lane_split + 2 * N_HC,
-                       comb_host + (uint64_t)lane * N_HC * N_HC,
-                       (size_t)comb_row);
+                const test_float_compare_stats weights_stats =
+                    test_compare_float_bits(
+                        ref_weights_host, simd_weights_host, n_used);
+                const test_float_compare_stats probs_stats =
+                    test_compare_float_bits(
+                        ref_probs_host, simd_probs_host, n_expert);
+                fprintf(stderr,
+                        "ds4-test: router SIMD finalize exactness "
+                        "case=%s mode=%s rep=%u selected=%zu/%u weights=%zu/%u "
+                        "probs=%zu/%u max_weight_ulp=%u max_prob_ulp=%u\n",
+                        c->name,
+                        fused_transform ? "fused-transform" :
+                        fused_weights ? "fused-weights" : "split-weights",
+                        fused_transform ? mode - 2u : 0u,
+                        selected_mismatch,
+                        n_used,
+                        weights_stats.mismatch_count,
+                        n_used,
+                        probs_stats.mismatch_count,
+                        n_expert,
+                        weights_stats.max_ulp,
+                        probs_stats.max_ulp);
+                TEST_ASSERT(selected_mismatch == 0);
+                TEST_ASSERT(weights_stats.mismatch_count == 0);
+                TEST_ASSERT(probs_stats.mismatch_count == 0);
+                total_selected_mismatch += selected_mismatch;
+                total_weights_mismatch += weights_stats.mismatch_count;
+                total_probs_mismatch += probs_stats.mismatch_count;
             }
-
-            test_metal_guarded_tensor *all[] = {
-                &x, &residual, &post, &comb, &split, &batch_attn,
-                &batch_hc, &fused_attn, &fused_hc,
-            };
-            for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
-                TEST_ASSERT(ds4_gpu_tensor_fill_f32(
-                                all[i]->base, guard,
-                                all[i]->total / sizeof(float)) != 0);
-            }
-            TEST_ASSERT(ds4_gpu_tensor_write(x.view, 0, x_host, B * x_row) != 0);
-            TEST_ASSERT(ds4_gpu_tensor_write(residual.view, 0, residual_host,
-                                               B * hc_row) != 0);
-            TEST_ASSERT(ds4_gpu_tensor_write(post.view, 0, post_host, B * post_row) != 0);
-            TEST_ASSERT(ds4_gpu_tensor_write(comb.view, 0, comb_host, B * comb_row) != 0);
-            TEST_ASSERT(ds4_gpu_tensor_write(split.view, 0, split_host, B * split_row) != 0);
-
-            ds4_gpu_tensor *batch_hc_used =
-                ds4_gpu_tensor_view(batch_hc.view, 0, B * hc_row);
-            TEST_ASSERT(batch_hc_used != NULL);
-            const int began = ds4_gpu_begin_commands();
-            TEST_ASSERT(began != 0);
-            if (began && batch_hc_used) {
-                for (uint32_t lane = 0; lane < B; lane++) {
-                    ds4_gpu_tensor *x_lane = ds4_gpu_tensor_view(x.view, lane * x_row, x_row);
-                    ds4_gpu_tensor *res_lane = ds4_gpu_tensor_view(
-                        residual.view, lane * hc_row, hc_row);
-                    ds4_gpu_tensor *split_lane = ds4_gpu_tensor_view(
-                        split.view, lane * split_row, split_row);
-                    ds4_gpu_tensor *attn_lane = ds4_gpu_tensor_view(
-                        fused_attn.view, lane * out_row, out_row);
-                    ds4_gpu_tensor *hc_lane = ds4_gpu_tensor_view(
-                        fused_hc.view, lane * hc_row, hc_row);
-                    TEST_ASSERT(x_lane && res_lane && split_lane && attn_lane && hc_lane);
-                    if (x_lane && res_lane && split_lane && attn_lane && hc_lane) {
-                        TEST_ASSERT(ds4_gpu_matmul_q8_0_hc_expand_tensor(
-                                        hc_lane, attn_lane, weights, weight_alloc,
-                                        weight_offset, in_dim, n_embd, x_lane,
-                                        res_lane, split_lane, n_embd, N_HC) != 0);
-                    }
-                    ds4_gpu_tensor_free(x_lane);
-                    ds4_gpu_tensor_free(res_lane);
-                    ds4_gpu_tensor_free(split_lane);
-                    ds4_gpu_tensor_free(attn_lane);
-                    ds4_gpu_tensor_free(hc_lane);
-                }
-                TEST_ASSERT(ds4_gpu_matmul_q8_0_decode_batch_tensor(
-                                batch_attn.view, weights, weight_alloc,
-                                weight_offset, in_dim, n_embd, x.view, B) != 0);
-                TEST_ASSERT(ds4_gpu_hc_expand_tensor(
-                                batch_hc_used, batch_attn.view, residual.view,
-                                post.view, comb.view, n_embd, N_HC) != 0);
-                TEST_ASSERT(ds4_gpu_end_commands() != 0);
-            }
-            ds4_gpu_tensor_free(batch_hc_used);
-
-            TEST_ASSERT(ds4_gpu_tensor_read(batch_attn.view, 0, batch_attn_host,
-                                              B * out_row) != 0);
-            TEST_ASSERT(ds4_gpu_tensor_read(fused_attn.view, 0, fused_attn_host,
-                                              B * out_row) != 0);
-            TEST_ASSERT(ds4_gpu_tensor_read(batch_hc.view, 0, batch_hc_host,
-                                              B * hc_row) != 0);
-            TEST_ASSERT(ds4_gpu_tensor_read(fused_hc.view, 0, fused_hc_host,
-                                              B * hc_row) != 0);
-            if (memcmp(batch_attn_host, fused_attn_host, (size_t)(B * out_row)) != 0) {
-                fprintf(stderr, "ds4-test: attn output_b mismatch B=%u mode=%u\n", B, mode);
-                TEST_ASSERT(false);
-            }
-            if (memcmp(batch_hc_host, fused_hc_host, (size_t)(B * hc_row)) != 0) {
-                fprintf(stderr, "ds4-test: after_attn_hc mismatch B=%u mode=%u\n", B, mode);
-                TEST_ASSERT(false);
-            }
-
-            test_metal_guarded_tensor_check(&x, B * x_row, guard);
-            test_metal_guarded_tensor_check(&residual, B * hc_row, guard);
-            test_metal_guarded_tensor_check(&post, B * post_row, guard);
-            test_metal_guarded_tensor_check(&comb, B * comb_row, guard);
-            test_metal_guarded_tensor_check(&split, B * split_row, guard);
-            test_metal_guarded_tensor_check(&batch_attn, B * out_row, guard);
-            test_metal_guarded_tensor_check(&batch_hc, B * hc_row, guard);
-            test_metal_guarded_tensor_check(&fused_attn, B * out_row, guard);
-            test_metal_guarded_tensor_check(&fused_hc, B * hc_row, guard);
         }
     }
 
-    free(x_host); free(residual_host); free(post_host); free(comb_host);
-    free(split_host); free(batch_attn_host); free(fused_attn_host);
-    free(batch_hc_host); free(fused_hc_host);
+    test_restore_env(disable_env, saved_disable);
+    test_restore_env(weights_disable_env, saved_weights_disable);
+    test_restore_env(transform_finalize_disable_env,
+                     saved_transform_finalize_disable);
+    test_restore_env(select_disable_env, saved_select_disable);
+    fprintf(stderr,
+            "ds4-test: router SIMD finalize total selected=%zu/%zu "
+            "weights=%zu/%zu probs=%zu/%zu\n",
+            total_selected_mismatch,
+            (sizeof(cases) / sizeof(cases[0])) * modes * (size_t)n_used,
+            total_weights_mismatch,
+            (sizeof(cases) / sizeof(cases[0])) * modes * (size_t)n_used,
+            total_probs_mismatch,
+            (sizeof(cases) / sizeof(cases[0])) * modes * (size_t)n_expert);
+    TEST_ASSERT(total_selected_mismatch == 0);
+    TEST_ASSERT(total_weights_mismatch == 0);
+    TEST_ASSERT(total_probs_mismatch == 0);
 
-    for (uint64_t i = 0; i < weight_offset; i++) {
-        TEST_ASSERT(((uint8_t *)weights)[i] == 0xa5);
-    }
-    for (uint64_t i = weight_offset + weight_bytes; i < weight_alloc; i++) {
-        TEST_ASSERT(((uint8_t *)weights)[i] == 0xa5);
+    free(simd_probs_host);
+    free(ref_probs_host);
+    free(logits_host);
+    ds4_gpu_tensor_free(simd_probs);
+    ds4_gpu_tensor_free(ref_probs);
+    ds4_gpu_tensor_free(simd_weights);
+    ds4_gpu_tensor_free(ref_weights);
+    ds4_gpu_tensor_free(simd_selected);
+    ds4_gpu_tensor_free(ref_selected);
+    ds4_gpu_tensor_free(logits);
+    free(model_raw);
+}
+
+static void test_metal_router_weights_batch_exact(void) {
+    typedef struct {
+        const char *name;
+        uint32_t n_tokens;
+        bool has_bias;
+        bool hash_mode;
+        uint32_t pattern;
+    } router_batch_case;
+    static const router_batch_case cases[] = {
+        { "rows2-unique", 2, false, false, 0 },
+        { "rows17-bias-ties", 17, true, false, 1 },
+        { "rows129-hash-duplicates", 129, false, true, 2 },
+        { "rows2048-typical", 2048, false, false, 0 },
+        { "rows3-clamp-underflow", 3, false, false, 3 },
+    };
+    const uint32_t n_expert = 256;
+    const uint32_t n_used = 6;
+    const uint32_t max_tokens = 2048;
+    const uint32_t hash_rows = 64;
+    const uint32_t repeats = 2;
+    const uint64_t logits_bytes =
+        (uint64_t)max_tokens * n_expert * sizeof(float);
+    const uint64_t selected_bytes =
+        (uint64_t)max_tokens * n_used * sizeof(int32_t);
+    const uint64_t weights_bytes =
+        (uint64_t)max_tokens * n_used * sizeof(float);
+    const uint64_t tokens_bytes = (uint64_t)max_tokens * sizeof(int32_t);
+    const uint64_t page = (uint64_t)getpagesize();
+    const uint64_t bias_offset = 0;
+    const uint64_t hash_offset = 2048;
+    const char *disable_env =
+        "DS4_METAL_DISABLE_ROUTER_WEIGHTS_BATCH_FUSION";
+    const char *select_disable_env =
+        "DS4_METAL_DISABLE_ROUTER_SELECT_FUSION";
+
+    void *model_raw = NULL;
+    TEST_ASSERT(posix_memalign(&model_raw, (size_t)page, (size_t)page) == 0);
+    ds4_gpu_tensor *logits = ds4_gpu_tensor_alloc(logits_bytes);
+    ds4_gpu_tensor *tokens = ds4_gpu_tensor_alloc(tokens_bytes);
+    ds4_gpu_tensor *ref_selected = ds4_gpu_tensor_alloc(selected_bytes);
+    ds4_gpu_tensor *batch_selected = ds4_gpu_tensor_alloc(selected_bytes);
+    ds4_gpu_tensor *ref_weights = ds4_gpu_tensor_alloc(weights_bytes);
+    ds4_gpu_tensor *batch_weights = ds4_gpu_tensor_alloc(weights_bytes);
+    ds4_gpu_tensor *ref_probs = ds4_gpu_tensor_alloc(logits_bytes);
+    ds4_gpu_tensor *batch_probs = ds4_gpu_tensor_alloc(logits_bytes);
+    float *logits_host = malloc((size_t)logits_bytes);
+    int32_t *tokens_host = malloc((size_t)tokens_bytes);
+    int32_t *ref_selected_host = malloc((size_t)selected_bytes);
+    int32_t *batch_selected_host = malloc((size_t)selected_bytes);
+    float *ref_weights_host = malloc((size_t)weights_bytes);
+    float *batch_weights_host = malloc((size_t)weights_bytes);
+    float *ref_probs_host = malloc((size_t)logits_bytes);
+    float *batch_probs_host = malloc((size_t)logits_bytes);
+    TEST_ASSERT(model_raw != NULL);
+    TEST_ASSERT(logits != NULL);
+    TEST_ASSERT(tokens != NULL);
+    TEST_ASSERT(ref_selected != NULL);
+    TEST_ASSERT(batch_selected != NULL);
+    TEST_ASSERT(ref_weights != NULL);
+    TEST_ASSERT(batch_weights != NULL);
+    TEST_ASSERT(ref_probs != NULL);
+    TEST_ASSERT(batch_probs != NULL);
+    TEST_ASSERT(logits_host != NULL);
+    TEST_ASSERT(tokens_host != NULL);
+    TEST_ASSERT(ref_selected_host != NULL);
+    TEST_ASSERT(batch_selected_host != NULL);
+    TEST_ASSERT(ref_weights_host != NULL);
+    TEST_ASSERT(batch_weights_host != NULL);
+    TEST_ASSERT(ref_probs_host != NULL);
+    TEST_ASSERT(batch_probs_host != NULL);
+
+    char *saved_disable = test_save_env(disable_env);
+    char *saved_select_disable = test_save_env(select_disable_env);
+    size_t total_selected_mismatch = 0;
+    size_t total_weights_mismatch = 0;
+    size_t total_probs_mismatch = 0;
+    const bool allocated = model_raw && logits && tokens && ref_selected &&
+        batch_selected && ref_weights && batch_weights && ref_probs &&
+        batch_probs && logits_host && tokens_host && ref_selected_host &&
+        batch_selected_host && ref_weights_host && batch_weights_host &&
+        ref_probs_host && batch_probs_host;
+    if (allocated) {
+        memset(model_raw, 0, (size_t)page);
+        float *bias = (float *)((uint8_t *)model_raw + bias_offset);
+        int32_t *hash = (int32_t *)((uint8_t *)model_raw + hash_offset);
+        for (uint32_t i = 0; i < n_expert; i++) {
+            bias[i] = (float)((int)((i * 29u) % 67u) - 33) / 16.0f;
+        }
+        for (uint32_t row = 0; row < hash_rows; row++) {
+            const int32_t base = (int32_t)((row * 37u) % n_expert);
+            hash[(uint64_t)row * n_used + 0u] = base;
+            hash[(uint64_t)row * n_used + 1u] = base;
+            hash[(uint64_t)row * n_used + 2u] = (base + 19) % (int32_t)n_expert;
+            hash[(uint64_t)row * n_used + 3u] = (base + 43) % (int32_t)n_expert;
+            hash[(uint64_t)row * n_used + 4u] = (base + 43) % (int32_t)n_expert;
+            hash[(uint64_t)row * n_used + 5u] = (base + 101) % (int32_t)n_expert;
+        }
+        for (uint32_t row = 0; row < max_tokens; row++) {
+            tokens_host[row] = (int32_t)((row * 13u + 7u) % hash_rows);
+        }
+
+        TEST_ASSERT(ds4_gpu_set_model_map(model_raw, page) != 0);
+        ds4_gpu_set_quality(false);
+        TEST_ASSERT(ds4_gpu_tensor_write(
+            tokens, 0, tokens_host, tokens_bytes) != 0);
+        TEST_ASSERT(unsetenv(select_disable_env) == 0);
+
+        for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+            const router_batch_case *c = &cases[ci];
+            const size_t prob_count = (size_t)c->n_tokens * n_expert;
+            const size_t route_count = (size_t)c->n_tokens * n_used;
+            const uint64_t case_probs_bytes = prob_count * sizeof(float);
+            const uint64_t case_selected_bytes = route_count * sizeof(int32_t);
+            const uint64_t case_weights_bytes = route_count * sizeof(float);
+            for (uint32_t row = 0; row < c->n_tokens; row++) {
+                for (uint32_t expert = 0; expert < n_expert; expert++) {
+                    const size_t index = (size_t)row * n_expert + expert;
+                    const int value =
+                        (int)((row * 131u + expert * 47u +
+                               (expert ^ (expert >> 3u)) * 13u) % 513u) -
+                        256;
+                    logits_host[index] = (float)value / 64.0f;
+                    if (c->pattern == 1) {
+                        logits_host[index] =
+                            -7.0f - (float)((row + expert) % 17u) / 64.0f;
+                    } else if (c->pattern == 3) {
+                        logits_host[index] =
+                            -30.0f - (float)((row * 17u + expert * 29u) % 11u);
+                    }
+                }
+                if (c->pattern == 1) {
+                    static const uint32_t tied[] = {
+                        7u, 19u, 43u, 71u, 103u, 149u, 211u, 239u,
+                    };
+                    for (size_t i = 0; i < sizeof(tied) / sizeof(tied[0]); i++) {
+                        logits_host[(size_t)row * n_expert + tied[i]] = 1.0f;
+                    }
+                }
+            }
+            TEST_ASSERT(ds4_gpu_tensor_write(
+                logits, 0, logits_host, case_probs_bytes) != 0);
+
+            TEST_ASSERT(setenv(disable_env, "1", 1) == 0);
+            TEST_ASSERT(ds4_gpu_router_select_batch_tensor(
+                ref_selected, ref_weights, ref_probs,
+                model_raw, page, bias_offset, hash_offset, hash_rows,
+                1, 0, c->has_bias, c->hash_mode, logits, tokens,
+                n_expert, n_used, 1.5f, c->n_tokens) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_read(
+                ref_selected, 0, ref_selected_host, case_selected_bytes) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_read(
+                ref_weights, 0, ref_weights_host, case_weights_bytes) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_read(
+                ref_probs, 0, ref_probs_host, case_probs_bytes) != 0);
+
+            if (c->hash_mode) {
+                for (uint32_t row = 0; row < c->n_tokens; row++) {
+                    const uint32_t hash_row = (uint32_t)tokens_host[row];
+                    for (uint32_t lane = 0; lane < n_used; lane++) {
+                        TEST_ASSERT(
+                            ref_selected_host[(size_t)row * n_used + lane] ==
+                            hash[(uint64_t)hash_row * n_used + lane]);
+                    }
+                }
+            }
+            if (c->pattern == 3) {
+                for (uint32_t row = 0; row < c->n_tokens; row++) {
+                    float sum = 0.0f;
+                    for (uint32_t lane = 0; lane < n_used; lane++) {
+                        const int32_t expert =
+                            ref_selected_host[(size_t)row * n_used + lane];
+                        sum += ref_probs_host[(size_t)row * n_expert +
+                                              (uint32_t)expert];
+                    }
+                    TEST_ASSERT(sum < 6.103515625e-5f);
+                }
+            }
+
+            TEST_ASSERT(unsetenv(disable_env) == 0);
+            for (uint32_t rep = 0; rep < repeats; rep++) {
+                TEST_ASSERT(ds4_gpu_router_select_batch_tensor(
+                    batch_selected, batch_weights, batch_probs,
+                    model_raw, page, bias_offset, hash_offset, hash_rows,
+                    1, 0, c->has_bias, c->hash_mode, logits, tokens,
+                    n_expert, n_used, 1.5f, c->n_tokens) != 0);
+                TEST_ASSERT(ds4_gpu_tensor_read(
+                    batch_selected, 0, batch_selected_host,
+                    case_selected_bytes) != 0);
+                TEST_ASSERT(ds4_gpu_tensor_read(
+                    batch_weights, 0, batch_weights_host,
+                    case_weights_bytes) != 0);
+                TEST_ASSERT(ds4_gpu_tensor_read(
+                    batch_probs, 0, batch_probs_host,
+                    case_probs_bytes) != 0);
+
+                size_t selected_mismatch = 0;
+                for (size_t i = 0; i < route_count; i++) {
+                    if (ref_selected_host[i] != batch_selected_host[i]) {
+                        selected_mismatch++;
+                    }
+                }
+                const test_float_compare_stats weights_stats =
+                    test_compare_float_bits(
+                        ref_weights_host, batch_weights_host, route_count);
+                const test_float_compare_stats probs_stats =
+                    test_compare_float_bits(
+                        ref_probs_host, batch_probs_host, prob_count);
+                fprintf(stderr,
+                        "ds4-test: router batch weights exactness "
+                        "case=%s rep=%u selected=%zu/%zu weights=%zu/%zu "
+                        "probs=%zu/%zu max_weight_ulp=%u max_prob_ulp=%u\n",
+                        c->name,
+                        rep,
+                        selected_mismatch,
+                        route_count,
+                        weights_stats.mismatch_count,
+                        route_count,
+                        probs_stats.mismatch_count,
+                        prob_count,
+                        weights_stats.max_ulp,
+                        probs_stats.max_ulp);
+                TEST_ASSERT(selected_mismatch == 0);
+                TEST_ASSERT(weights_stats.mismatch_count == 0);
+                TEST_ASSERT(probs_stats.mismatch_count == 0);
+                total_selected_mismatch += selected_mismatch;
+                total_weights_mismatch += weights_stats.mismatch_count;
+                total_probs_mismatch += probs_stats.mismatch_count;
+            }
+        }
     }
 
-done:
-    test_metal_guarded_tensor_free(&x);
-    test_metal_guarded_tensor_free(&residual);
-    test_metal_guarded_tensor_free(&post);
-    test_metal_guarded_tensor_free(&comb);
-    test_metal_guarded_tensor_free(&split);
-    test_metal_guarded_tensor_free(&batch_attn);
-    test_metal_guarded_tensor_free(&batch_hc);
-    test_metal_guarded_tensor_free(&fused_attn);
-    test_metal_guarded_tensor_free(&fused_hc);
-    free(weights);
+    test_restore_env(disable_env, saved_disable);
+    test_restore_env(select_disable_env, saved_select_disable);
+    fprintf(stderr,
+            "ds4-test: router batch weights total selected=%zu "
+            "weights=%zu probs=%zu\n",
+            total_selected_mismatch,
+            total_weights_mismatch,
+            total_probs_mismatch);
+    TEST_ASSERT(total_selected_mismatch == 0);
+    TEST_ASSERT(total_weights_mismatch == 0);
+    TEST_ASSERT(total_probs_mismatch == 0);
+
+    free(batch_probs_host);
+    free(ref_probs_host);
+    free(batch_weights_host);
+    free(ref_weights_host);
+    free(batch_selected_host);
+    free(ref_selected_host);
+    free(tokens_host);
+    free(logits_host);
+    ds4_gpu_tensor_free(batch_probs);
+    ds4_gpu_tensor_free(ref_probs);
+    ds4_gpu_tensor_free(batch_weights);
+    ds4_gpu_tensor_free(ref_weights);
+    ds4_gpu_tensor_free(batch_selected);
+    ds4_gpu_tensor_free(ref_selected);
+    ds4_gpu_tensor_free(tokens);
+    ds4_gpu_tensor_free(logits);
+    free(model_raw);
 }
 #endif
 
@@ -1364,11 +4546,27 @@ static void test_metal_kernel_group(void) {
     test_metal_f16_matvec_fast_nr0_4();
     test_metal_f16_prefill_matmul();
     test_metal_q8_0_prefill_matmul();
-#ifdef __APPLE__
-    test_metal_q8_0_decode_batch_exact();
-    test_metal_shared_gate_up_batch_exact();
-    test_metal_shared_down_batch_hc_exact();
-    test_metal_attn_output_b_batch_hc_exact();
+    test_metal_pack_slot_rows_f32();
+    test_metal_store_raw_kv_batch_wrap();
+    test_dspark_cache_window_crop();
+    test_metal_q8_0_decode_pair_exact();
+#if defined(__APPLE__)
+    test_metal_f16_compressor_pair_state_store_exact();
+    test_metal_compressor_ape_add_exact();
+    test_metal_compressor_ratio4_pack_exact();
+    test_metal_compressor_ratio4_replay_pack_exact();
+    test_metal_compressor_ratio4_direct_pool_exact();
+    test_metal_inplace_rope_pair_exact();
+    test_metal_contiguous_f32_f16_roundtrip_exact();
+    test_metal_gathered_kv_stage_exact();
+    test_metal_contiguous_compressed_f16_attention_exact();
+    test_metal_persistent_zero_attention_mask_exact();
+    test_metal_zero_prefix_prefill_mask_cache_exact();
+    test_metal_hc_split_weighted_sum_norm_batch_exact();
+    test_metal_output_hc_weights4_exact();
+    test_metal_hc_rms_scale_project_f16_exact();
+    test_metal_router_simd_finalize_exact();
+    test_metal_router_weights_batch_exact();
 #endif
 }
 
@@ -1740,7 +4938,13 @@ static void test_logprob_vector_case(ds4_engine *engine, const test_vec_case *vc
     }
 
     char err[160];
-    TEST_ASSERT(ds4_session_sync(session, &prompt, err, sizeof(err)) == 0);
+    if (ds4_session_sync(session, &prompt, err, sizeof(err)) != 0) {
+        fprintf(stderr, "ds4-test: vector %s prefill failed: %s\n", vc->id, err);
+        TEST_ASSERT(false);
+        ds4_session_free(session);
+        ds4_tokens_free(&prompt);
+        return;
+    }
 
     ds4_token_score scores[20];
     for (int i = 0; i < vc->nsteps; i++) {
@@ -1779,7 +4983,12 @@ static void test_logprob_vector_case(ds4_engine *engine, const test_vec_case *vc
         }
 
         if (i + 1 < vc->nsteps) {
-            TEST_ASSERT(ds4_session_eval(session, token, err, sizeof(err)) == 0);
+            if (ds4_session_eval(session, token, err, sizeof(err)) != 0) {
+                fprintf(stderr, "ds4-test: vector %s step %d eval failed: %s\n",
+                        vc->id, i, err);
+                TEST_ASSERT(false);
+                break;
+            }
         }
     }
 
@@ -1787,7 +4996,8 @@ static void test_logprob_vector_case(ds4_engine *engine, const test_vec_case *vc
     ds4_tokens_free(&prompt);
 }
 
-static bool test_logprob_vector_case_disabled(const test_vec_case *vc) {
+static bool test_logprob_vector_case_disabled(const char *path,
+                                              const test_vec_case *vc) {
     /*
      * This one long-context vector currently matches the public DeepSeek API less
      * after adding the official Hadamard+FP4 indexer path.  The public official
@@ -1795,12 +5005,15 @@ static bool test_logprob_vector_case_disabled(const test_vec_case *vc) {
      * slightly lower local perplexity on the A/B check we ran, so DS4 keeps that
      * implementation and only excludes this brittle API fixture for now.
      */
-    return !strcmp(vc->id, "long_memory_archive");
+    return !strcmp(path, "tests/test-vectors/flash-pre-0731/official.vec") &&
+           !strcmp(vc->id, "long_memory_archive");
 }
 
 static void test_official_logprob_vectors_run(const char *case_filter) {
     const char *path = getenv("DS4_TEST_VECTOR_FILE");
-    if (!path || !path[0]) path = "tests/test-vectors/official.vec";
+    if (!path || !path[0]) {
+        path = "tests/test-vectors/flash-0731/official.vec";
+    }
     FILE *fp = fopen(path, "rb");
     TEST_ASSERT(fp != NULL);
     if (!fp) return;
@@ -1831,7 +5044,7 @@ static void test_official_logprob_vectors_run(const char *case_filter) {
         if (case_filter && case_filter[0] && strcmp(vc.id, case_filter)) {
             continue;
         }
-        if (test_logprob_vector_case_disabled(&vc)) {
+        if (test_logprob_vector_case_disabled(path, &vc)) {
             fprintf(stderr, "ds4-test: vector %s skipped (API/official graph mismatch)\n",
                     vc.id);
             continue;
@@ -2077,7 +5290,9 @@ static void test_local_golden_case_run(ds4_engine *engine,
 
 static void test_local_golden_vectors(void) {
     const char *path = getenv("DS4_TEST_LOCAL_GOLDEN_FILE");
-    if (!path || !path[0]) path = "tests/test-vectors/local-golden.vec";
+    if (!path || !path[0]) {
+        path = "tests/test-vectors/flash-0731/local-golden.vec";
+    }
     FILE *fp = fopen(path, "rb");
     TEST_ASSERT(fp != NULL);
     if (!fp) return;
@@ -2392,7 +5607,9 @@ static bool test_mpp_eq_case_selected(const char *id) {
 
 static int test_load_mpp_cases(ds4_engine *engine, test_mpp_eq_case *cases, int cap) {
     const char *path = getenv("DS4_TEST_VECTOR_FILE");
-    if (!path || !path[0]) path = "tests/test-vectors/official.vec";
+    if (!path || !path[0]) {
+        path = "tests/test-vectors/flash-0731/official.vec";
+    }
     FILE *fp = fopen(path, "rb");
     TEST_ASSERT(fp != NULL);
     if (!fp) return 0;
@@ -2655,18 +5872,29 @@ static void test_streaming_decode_prefill_correctness(void) {
     for (int i = 0; i < ncase; i++) test_mpp_eq_case_free(&cases[i]);
 }
 
+#define TEST_LIST_FILES_USER_PROMPT \
+    "Use the list_files tool to list the current directory exactly once, " \
+    "then report the listed files and stop."
+
+#define TEST_LIST_FILES_TOOL_JSON \
+    "{\"type\":\"function\",\"function\":{" \
+        "\"name\":\"list_files\"," \
+        "\"description\":\"List files in a directory.\"," \
+        "\"parameters\":{\"type\":\"object\",\"properties\":{" \
+            "\"path\":{\"type\":\"string\",\"description\":\"Directory path to list.\"}" \
+        "},\"required\":[\"path\"]}" \
+    "}}"
+
+#define TEST_LIST_FILES_RESULT "[\"README.md\",\"Makefile\",\"ds4.c\",\"metal\"]"
+
 static const char *test_tool_call_request_json(void) {
     return
         "{"
         "\"model\":\"deepseek-v4-flash\","
-        "\"messages\":[{\"role\":\"user\",\"content\":\"List the files in the current directory. Use the provided tool; do not answer in prose.\"}],"
-        "\"tools\":[{\"type\":\"function\",\"function\":{"
-            "\"name\":\"list_files\","
-            "\"description\":\"List files in a directory.\","
-            "\"parameters\":{\"type\":\"object\",\"properties\":{"
-                "\"path\":{\"type\":\"string\",\"description\":\"Directory path to list.\"}"
-            "},\"required\":[\"path\"]}"
-        "}}],"
+        "\"messages\":[{\"role\":\"user\",\"content\":\""
+            TEST_LIST_FILES_USER_PROMPT
+        "\"}],"
+        "\"tools\":[" TEST_LIST_FILES_TOOL_JSON "],"
         "\"tool_choice\":\"auto\","
         "\"think\":false,"
         "\"temperature\":0,"
@@ -2675,156 +5903,56 @@ static const char *test_tool_call_request_json(void) {
         "}";
 }
 
-static const char *test_think_recovery_request_json(void) {
-    return
-        "{"
-        "\"model\":\"deepseek-v4-flash\","
-        "\"messages\":[{\"role\":\"user\",\"content\":\"List the files in the current directory. Use the provided tool; do not answer in prose.\"}],"
-        "\"tools\":[{\"type\":\"function\",\"function\":{"
-            "\"name\":\"list_files\","
-            "\"description\":\"List files in a directory.\","
-            "\"parameters\":{\"type\":\"object\",\"properties\":{"
-                "\"path\":{\"type\":\"string\",\"description\":\"Directory path to list.\"}"
-            "},\"required\":[\"path\"]}"
-        "}}],"
-        "\"tool_choice\":\"auto\","
-        "\"think\":true,"
-        "\"temperature\":0,"
-        "\"max_tokens\":384,"
-        "\"stream\":false"
-        "}";
+static char *test_tool_result_request_json(const char *assistant_content,
+                                           const tool_call *call) {
+    if (!call || !call->id || !call->id[0]) return NULL;
+
+    buf b = {0};
+    buf_puts(&b,
+        "{\"model\":\"deepseek-v4-flash\",\"messages\":["
+        "{\"role\":\"user\",\"content\":");
+    json_escape(&b, TEST_LIST_FILES_USER_PROMPT);
+    buf_puts(&b, "},{\"role\":\"assistant\",\"content\":");
+    json_escape(&b, assistant_content ? assistant_content : "");
+    buf_puts(&b, ",\"tool_calls\":[{\"id\":");
+    json_escape(&b, call->id);
+    buf_puts(&b, ",\"type\":\"function\",\"function\":{\"name\":");
+    json_escape(&b, call->name ? call->name : "");
+    buf_puts(&b, ",\"arguments\":");
+    json_escape(&b, call->arguments ? call->arguments : "{}");
+    buf_puts(&b, "}}]},{\"role\":\"tool\",\"tool_call_id\":");
+    json_escape(&b, call->id);
+    buf_puts(&b, ",\"content\":");
+    json_escape(&b, TEST_LIST_FILES_RESULT);
+    buf_puts(&b,
+        "}],\"tools\":[" TEST_LIST_FILES_TOOL_JSON "],"
+        "\"tool_choice\":\"auto\",\"think\":false,"
+        "\"temperature\":0,\"max_tokens\":256,\"stream\":false}");
+    return buf_take(&b);
 }
 
-/* The model sometimes opens a DSML stanza without closing </think> first.
- * The server's forward recovery must force the close plus a fresh stanza
- * opening, after which the model must still complete a valid call.  The
- * malformed prefix is teacher-forced so the regression is deterministic and
- * does not depend on coaxing the model into misbehaving. */
+/* A complete tool call inside unclosed reasoning is recovered directly. The
+ * detector must wait for the complete block, and the parser must keep only the
+ * preceding prose in reasoning_content. */
 static void test_think_tool_recovery(void) {
-    ds4_engine *engine = test_get_engine(false);
-    if (!engine) return;
+    const char *generated =
+        "The user wants a directory listing.\n\n"
+        DS4_TOOL_CALLS_START "\n"
+        DS4_INVOKE_START " name=\"list_files\">\n"
+        DS4_PARAM_START " name=\"path\" string=\"true\">." DS4_PARAM_END "\n"
+        DS4_INVOKE_END "\n"
+        DS4_TOOL_CALLS_END;
 
-    request r;
-    char err[160];
-    TEST_ASSERT(parse_chat_request(engine, NULL, test_think_recovery_request_json(),
-                                   512, 32768, &r, err, sizeof(err)));
-
-    ds4_session *session = NULL;
-    TEST_ASSERT(ds4_session_create(&session, engine, 32768) == 0);
-    if (!session) {
-        request_free(&r);
-        return;
-    }
-    TEST_ASSERT(ds4_session_sync(session, &r.prompt, err, sizeof(err)) == 0);
-
-    if (getenv("DS4_TEST_RECOVERY_PROBE") != NULL) {
-        /* Diagnostic: print the model's natural tool-call turn for this
-         * request instead of running the recovery. */
-        buf nat = {0};
-        uint64_t prng = 7;
-        for (int i = 0; i < 300; i++) {
-            int token = ds4_session_sample(session, 0.0f, 0, 1.0f, 0.0f, &prng);
-            if (token == ds4_token_eos(engine)) break;
-            size_t plen = 0;
-            char *p = ds4_token_text(engine, token, &plen);
-            buf_append(&nat, p, plen);
-            free(p);
-            bool ps = false, pe = false;
-            observe_tool_markers(nat.ptr, &ps, &pe, NULL);
-            if (pe) break;
-            if (ds4_session_eval(session, token, err, sizeof(err)) != 0) break;
-        }
-        fprintf(stderr, "ds4-test: natural turn=[%s]\n", nat.ptr ? nat.ptr : "");
-        buf_free(&nat);
-        ds4_session_free(session);
-        request_free(&r);
-        test_close_engine(false);
-        return;
-    }
-
-    thinking_state thinking = thinking_state_from_prompt(&r);
     buf text = {0};
-    buf forced = {0};
-    if (!thinking.inside) buf_append(&forced, "<think>", 7);
-    const char *body =
-        "The user wants a directory listing. I will call the "
-        "list_files tool right away.\n\n" DS4_TOOL_CALLS_START;
-    buf_append(&forced, body, strlen(body));
-
-    server srv;
-    memset(&srv, 0, sizeof(srv));
-    srv.engine = engine;
-    session_slot srv_slot;
-    memset(&srv_slot, 0, sizeof(srv_slot));
-    srv_slot.session = session;
-    srv.slots = &srv_slot;
-    srv.nslots = 1;
-    srv.cur = &srv_slot;
-
-    /* Replay the malformed prefix exactly as the worker loop would see it:
-     * token by token, running the recovery scan after each piece.  The stanza
-     * opening spans several tokens, so this also checks that detection does
-     * not depend on how the marker happens to be tokenized: recovery must
-     * stay quiet on every partial prefix and trigger exactly when the
-     * opening completes. */
-    ds4_tokens toks = {0};
-    ds4_tokenize_rendered_chat(engine, forced.ptr, &toks);
-    TEST_ASSERT(toks.len > 1);
     size_t scan_from = 0;
-    int completion = 0;
-    int rec = 0;
-    int triggered_at = -1;
-    for (int i = 0; i < toks.len; i++) {
-        TEST_ASSERT(ds4_session_eval(session, toks.v[i], err, sizeof(err)) == 0);
-        size_t piece_len = 0;
-        char *piece = ds4_token_text(engine, toks.v[i], &piece_len);
-        buf_append(&text, piece, piece_len);
-        thinking_state_feed(&thinking, piece, piece_len);
-        free(piece);
-        TEST_ASSERT(thinking.inside);
-        rec = chat_think_tool_recovery(&srv, &text, &thinking, &scan_from,
-                                       &completion, 512, err, sizeof(err));
-        TEST_ASSERT(rec >= 0);
-        if (rec == 1) {
-            triggered_at = i;
-            break;
-        }
+    bool complete = false;
+    for (size_t i = 0; generated[i]; i++) {
+        buf_append(&text, generated + i, 1);
+        complete = complete_tool_call_inside_thinking(text.ptr, text.len,
+                                                      &scan_from);
+        TEST_ASSERT(complete == (generated[i + 1] == '\0'));
     }
-    fprintf(stderr,
-            "ds4-test: think-tool-recovery trigger=%d/%d injected_tokens=%d\n",
-            triggered_at, toks.len, completion);
-    TEST_ASSERT(rec == 1);
-    TEST_ASSERT(triggered_at == toks.len - 1);
-    ds4_tokens_free(&toks);
-    buf_free(&forced);
-    TEST_ASSERT(!thinking.inside);
-    TEST_ASSERT(completion > 0);
-    TEST_ASSERT(text.ptr && text.len >= 10 &&
-                !memcmp(text.ptr + text.len - 10, "</think>\n\n", 10));
-
-    /* The model must now complete a valid call on the executable side. */
-    uint64_t rng = 123;
-    bool decode_ok = true;
-    bool saw_start = false;
-    bool saw_end = false;
-    for (int i = 0; i < 256 && !saw_end; i++) {
-        int token = ds4_session_sample(session, 0.0f, 0, 1.0f, 0.0f, &rng);
-        if (token == ds4_token_eos(engine)) break;
-        size_t piece_len = 0;
-        char *piece = ds4_token_text(engine, token, &piece_len);
-        buf_append(&text, piece, piece_len);
-        free(piece);
-        observe_tool_markers(text.ptr, &saw_start, &saw_end, NULL);
-        if (saw_end) break;
-        if (ds4_session_eval(session, token, err, sizeof(err)) != 0) {
-            decode_ok = false;
-            break;
-        }
-    }
-    fprintf(stderr, "ds4-test: think-tool-recovery continuation=[%s]\n",
-            text.ptr ? text.ptr : "");
-    TEST_ASSERT(decode_ok);
-    TEST_ASSERT(saw_end);
+    TEST_ASSERT(complete);
 
     char *content = NULL;
     char *reasoning = NULL;
@@ -2833,74 +5961,202 @@ static void test_think_tool_recovery(void) {
                                              &content, &reasoning, &calls);
     TEST_ASSERT(parsed);
     TEST_ASSERT(calls.len > 0 && !strcmp(calls.v[0].name, "list_files"));
-    TEST_ASSERT(reasoning && strstr(reasoning, "list_files tool right away"));
+    TEST_ASSERT(calls.v[0].arguments && strstr(calls.v[0].arguments, "\"path\": \".\""));
+    TEST_ASSERT(content && content[0] == '\0');
+    TEST_ASSERT(reasoning && !strcmp(reasoning, "The user wants a directory listing."));
 
     fprintf(stderr,
-            "ds4-test: think-tool-recovery recovered=%d gen_tokens=%d calls=%d name=%s\n",
-            rec, completion, calls.len, calls.len ? calls.v[0].name : "-");
+            "ds4-test: think-tool-recovery complete=%d calls=%d name=%s\n",
+            complete ? 1 : 0, calls.len, calls.len ? calls.v[0].name : "-");
 
     free(content);
     free(reasoning);
     tool_calls_free(&calls);
     buf_free(&text);
-    ds4_session_free(session);
-    request_free(&r);
-    test_close_engine(false);
+}
+
+typedef struct {
+    char *raw;
+    char *content;
+    char *reasoning;
+    tool_calls calls;
+    const char *finish;
+} test_chat_turn;
+
+static void test_chat_turn_free(test_chat_turn *turn) {
+    if (!turn) return;
+    free(turn->raw);
+    free(turn->content);
+    free(turn->reasoning);
+    tool_calls_free(&turn->calls);
+    memset(turn, 0, sizeof(*turn));
+}
+
+/* Run the same greedy stop/tool-marker/response parse path needed by the server,
+ * while keeping one session alive so the next request genuinely continues from
+ * this sampled turn. */
+static bool test_generate_chat_turn(ds4_engine *engine, ds4_session *session,
+                                    const request *r, test_chat_turn *turn) {
+    memset(turn, 0, sizeof(*turn));
+    char err[160] = {0};
+    if (ds4_session_sync(session, &r->prompt, err, sizeof(err)) != 0) {
+        fprintf(stderr, "ds4-test: tool-call sync failed: %s\n", err);
+        turn->finish = "error";
+        return false;
+    }
+
+    buf text = {0};
+    uint64_t rng = 123;
+    const char *finish = "length";
+    bool saw_tool_start = false;
+    bool saw_tool_end = false;
+    bool decode_ok = true;
+
+    for (int i = 0; i < r->max_tokens; i++) {
+        int token = ds4_session_sample(session, r->temperature, r->top_k,
+                                       r->top_p, r->min_p, &rng);
+        if (ds4_token_is_stop_for_think_mode(engine, token, r->think_mode)) {
+            finish = "stop";
+            break;
+        }
+        if (ds4_session_eval(session, token, err, sizeof(err)) != 0) {
+            finish = "error";
+            decode_ok = false;
+            break;
+        }
+
+        size_t piece_len = 0;
+        char *piece = ds4_token_text(engine, token, &piece_len);
+        buf_append(&text, piece, piece_len);
+        free(piece);
+        if (r->has_tools) {
+            observe_tool_markers(text.ptr ? text.ptr : "",
+                                 &saw_tool_start, &saw_tool_end, NULL);
+            if (saw_tool_end) {
+                finish = "tool_calls";
+                break;
+            }
+        }
+    }
+
+    turn->raw = buf_take(&text);
+    turn->finish = finish;
+    if (!decode_ok) {
+        fprintf(stderr, "ds4-test: tool-call decode failed: %s\n", err);
+        return false;
+    }
+
+    bool recovered = false;
+    bool parsed = parse_generated_message_for_response_for_syntax(
+        r->model_syntax,
+        turn->raw ? turn->raw : "",
+        r->has_tools,
+        saw_tool_start,
+        ds4_think_mode_enabled(r->think_mode),
+        &turn->finish,
+        err,
+        sizeof(err),
+        &turn->content,
+        &turn->reasoning,
+        &turn->calls,
+        &recovered);
+    if (turn->calls.len > 0) turn->finish = "tool_calls";
+    if (!parsed) {
+        fprintf(stderr,
+                "ds4-test: generated message parse failed: %s recovered=%d raw=%s\n",
+                err, recovered ? 1 : 0, turn->raw ? turn->raw : "");
+    }
+    return parsed;
 }
 
 static void test_tool_call_quality_one(bool quality) {
     ds4_engine *engine = test_get_engine(quality);
     if (!engine) return;
 
-    request r;
-    char err[160];
-    TEST_ASSERT(parse_chat_request(engine, NULL, test_tool_call_request_json(),
-                                   512, 32768, &r, err, sizeof(err)));
+    server s = {0};
+    s.engine = engine;
+    pthread_mutex_init(&s.tool_mu, NULL);
 
+    request first_request = {0};
+    request second_request = {0};
     ds4_session *session = NULL;
-    TEST_ASSERT(ds4_session_create(&session, engine, 32768) == 0);
-    if (!session) {
-        request_free(&r);
-        return;
+    test_chat_turn first = {0};
+    test_chat_turn second = {0};
+    char *second_body = NULL;
+    char err[160] = {0};
+
+    bool request_ok = parse_chat_request(engine, &s,
+                                         test_tool_call_request_json(),
+                                         512, 32768, &first_request,
+                                         err, sizeof(err));
+    TEST_ASSERT(request_ok);
+    if (!request_ok) goto done;
+
+    bool session_ok = ds4_session_create(&session, engine, 32768) == 0;
+    TEST_ASSERT(session_ok);
+    if (!session_ok) goto done;
+
+    bool first_ok = test_generate_chat_turn(engine, session,
+                                            &first_request, &first);
+    TEST_ASSERT(first_ok);
+    TEST_ASSERT(first.finish && !strcmp(first.finish, "tool_calls"));
+    TEST_ASSERT(first.calls.len == 1);
+    TEST_ASSERT(first.calls.len == 1 && first.calls.v[0].name &&
+                !strcmp(first.calls.v[0].name, "list_files"));
+    TEST_ASSERT(first.calls.raw_tool_text && first.calls.raw_tool_text[0]);
+    if (!first_ok || first.calls.len != 1 ||
+        !first.calls.v[0].name ||
+        strcmp(first.calls.v[0].name, "list_files") ||
+        !first.calls.raw_tool_text || !first.calls.raw_tool_text[0]) {
+        goto done;
     }
-    TEST_ASSERT(ds4_session_sync(session, &r.prompt, err, sizeof(err)) == 0);
 
-    buf text = {0};
-    uint64_t rng = 123;
-    bool decode_ok = true;
-    bool saw_tool_start = false;
-    bool saw_tool_end = false;
-    for (int i = 0; i < r.max_tokens; i++) {
-        int token = ds4_session_sample(session, r.temperature, r.top_k,
-                                       r.top_p, r.min_p, &rng);
-        size_t piece_len = 0;
-        char *piece = ds4_token_text(engine, token, &piece_len);
-        buf_append(&text, piece, piece_len);
-        free(piece);
-        observe_tool_markers(text.ptr ? text.ptr : "", &saw_tool_start, &saw_tool_end, NULL);
-        if (saw_tool_end) break;
-        if (ds4_session_eval(session, token, err, sizeof(err)) != 0) {
-            decode_ok = false;
-            break;
-        }
-    }
+    /* Use the real response-side id assignment and exact sampled-DSML memory.
+     * The same id is serialized on both the assistant call and tool result. */
+    assign_tool_call_ids(&s, &first.calls, API_OPENAI);
+    TEST_ASSERT(first.calls.v[0].id && first.calls.v[0].id[0]);
+    if (!first.calls.v[0].id || !first.calls.v[0].id[0]) goto done;
+    tool_memory_remember(&s, &first.calls);
 
-    char *content = NULL;
-    char *reasoning = NULL;
-    tool_calls calls = {0};
-    bool parsed = parse_generated_message_ex(text.ptr ? text.ptr : "",
-                                             false, &content, &reasoning, &calls);
-    TEST_ASSERT(decode_ok);
-    TEST_ASSERT(parsed);
-    TEST_ASSERT(calls.len > 0);
-    TEST_ASSERT(calls.len > 0 && !strcmp(calls.v[0].name, "list_files"));
+    second_body = test_tool_result_request_json(first.content,
+                                                &first.calls.v[0]);
+    TEST_ASSERT(second_body != NULL);
+    if (!second_body) goto done;
 
-    free(content);
-    free(reasoning);
-    tool_calls_free(&calls);
-    buf_free(&text);
+    err[0] = '\0';
+    request_ok = parse_chat_request(engine, &s, second_body,
+                                    512, 32768, &second_request,
+                                    err, sizeof(err));
+    TEST_ASSERT(request_ok);
+    if (!request_ok) goto done;
+    TEST_ASSERT(second_request.tool_replay.mem == 1);
+    TEST_ASSERT(second_request.tool_replay.disk == 0);
+    TEST_ASSERT(second_request.tool_replay.canonical == 0);
+    TEST_ASSERT(second_request.tool_replay.missing_ids == 0);
+
+    bool second_ok = test_generate_chat_turn(engine, session,
+                                             &second_request, &second);
+    TEST_ASSERT(second_ok);
+    TEST_ASSERT(second.finish && !strcmp(second.finish, "stop"));
+    TEST_ASSERT(second.calls.len == 0);
+    TEST_ASSERT(second.content && second.content[0]);
+
+    fprintf(stderr,
+            "ds4-test: post-tool-result turn1 finish_reason=%s tool_calls=%d "
+            "turn2 finish_reason=%s tool_calls=%d replay_mem=%d\n",
+            first.finish ? first.finish : "-", first.calls.len,
+            second.finish ? second.finish : "-", second.calls.len,
+            second_request.tool_replay.mem);
+
+done:
+    free(second_body);
+    test_chat_turn_free(&second);
+    test_chat_turn_free(&first);
     ds4_session_free(session);
-    request_free(&r);
+    request_free(&second_request);
+    request_free(&first_request);
+    tool_memory_free(&s.tool_mem);
+    pthread_mutex_destroy(&s.tool_mu);
 }
 
 static void test_tool_call_quality(void) {
@@ -3016,6 +6272,36 @@ static const char *test_mtp_copy_prompt(void) {
 }
 
 #define TEST_MTP_MAXGEN 256
+#define TEST_DSPARK_MAXGEN 128
+
+static ds4_engine *test_open_dspark_engine(const char *support_path) {
+    ds4_engine *engine = NULL;
+    ds4_engine_options opt = {
+        .model_path = test_model_path(),
+#ifdef __APPLE__
+        .backend = DS4_BACKEND_METAL,
+#else
+        .backend = DS4_BACKEND_CUDA,
+#endif
+        .quality = false,
+        .ssd_streaming = test_env_bool("DS4_TEST_SSD_STREAMING"),
+        .ssd_streaming_cold = test_env_bool("DS4_TEST_SSD_STREAMING_COLD"),
+        .ssd_streaming_cache_experts =
+            test_env_u32("DS4_TEST_SSD_STREAMING_CACHE_EXPERTS"),
+        .ssd_streaming_cache_bytes =
+            test_env_gib("DS4_TEST_SSD_STREAMING_CACHE_GB"),
+        .ssd_streaming_preload_experts =
+            test_env_u32("DS4_TEST_SSD_STREAMING_PRELOAD_EXPERTS"),
+        .mtp_path = support_path,
+        .mtp_draft_tokens = 0,
+        .dspark = true,
+        .dspark_confidence_threshold = 0.9f,
+        .dspark_confidence_threshold_set = true,
+    };
+    const int rc = ds4_engine_open(&engine, &opt);
+    TEST_ASSERT(rc == 0);
+    return rc == 0 ? engine : NULL;
+}
 
 /* Regression for the swapped top-k arguments in metal_graph_verify_suffix_tops
  * at draft depth > 2.  Replays the committed speculative tokens through plain
@@ -3060,1401 +6346,64 @@ static void test_mtp_verify_depth(void) {
     ds4_tokens_free(&prompt);
 }
 
-#ifdef __APPLE__
-#define TEST_METAL_BATCH_MAX_LANES 8
-
-typedef struct {
-    ds4_session *session[TEST_METAL_BATCH_MAX_LANES];
-    ds4_session_snapshot base[TEST_METAL_BATCH_MAX_LANES];
-    ds4_session_snapshot before[TEST_METAL_BATCH_MAX_LANES];
-    ds4_session_snapshot serial_after[TEST_METAL_BATCH_MAX_LANES];
-    ds4_session_snapshot batch_after[TEST_METAL_BATCH_MAX_LANES];
-    float *reference;
-    int vocab;
-    uint64_t compared_logits;
-} test_metal_batch_fixture;
-
-static bool test_metal_batch_restore(
-        ds4_session *session,
-        const ds4_session_snapshot *snapshot,
-        const char *where) {
-    char err[160] = {0};
-    if (ds4_session_load_snapshot(session, snapshot, err, sizeof(err)) == 0) {
-        return true;
-    }
-    fprintf(stderr, "ds4-test: Metal batch snapshot restore failed at %s: %s\n",
-            where, err);
-    TEST_ASSERT(false);
-    return false;
-}
-
-/* Compare one changing active set from its current frontier.  The singleton
- * run advances the real sessions first, then snapshots restore that identical
- * frontier before the batched run.  This keeps the test to one set of eight
- * Metal graphs while checking the public session API and full vocabulary
- * logits after every step. */
-static bool test_metal_batch_compare_step(
-        test_metal_batch_fixture *f,
-        const uint32_t *active,
-        uint32_t n_active,
-        const char *case_name,
-        uint32_t step) {
-    ds4_session *lanes[TEST_METAL_BATCH_MAX_LANES];
-    int tokens[TEST_METAL_BATCH_MAX_LANES];
-    char err[160] = {0};
-
-    TEST_ASSERT(n_active >= 2 && n_active <= TEST_METAL_BATCH_MAX_LANES);
-    if (n_active < 2 || n_active > TEST_METAL_BATCH_MAX_LANES) return false;
-    for (uint32_t b = 0; b < n_active; b++) {
-        TEST_ASSERT(active[b] < TEST_METAL_BATCH_MAX_LANES);
-        if (active[b] >= TEST_METAL_BATCH_MAX_LANES) return false;
-        lanes[b] = f->session[active[b]];
-        tokens[b] = ds4_session_argmax(lanes[b]);
-        if (ds4_session_save_snapshot(lanes[b], &f->before[b], err, sizeof(err)) != 0) {
-            fprintf(stderr,
-                    "ds4-test: Metal batch snapshot save failed case=%s step=%u lane=%u: %s\n",
-                    case_name, step, b, err);
-            TEST_ASSERT(false);
-            return false;
-        }
-    }
-
-    for (uint32_t b = 0; b < n_active; b++) {
-        if (ds4_session_eval(lanes[b], tokens[b], err, sizeof(err)) != 0) {
-            fprintf(stderr,
-                    "ds4-test: singleton eval failed case=%s step=%u lane=%u: %s\n",
-                    case_name, step, b, err);
-            TEST_ASSERT(false);
-            return false;
-        }
-    }
-    for (uint32_t b = 0; b < n_active; b++) {
-        float *dst = f->reference + (uint64_t)b * (uint32_t)f->vocab;
-        TEST_ASSERT(ds4_session_copy_logits(lanes[b], dst, f->vocab) == f->vocab);
-        if (ds4_session_save_snapshot(lanes[b], &f->serial_after[b],
-                                      err, sizeof(err)) != 0) {
-            fprintf(stderr,
-                    "ds4-test: singleton post-step snapshot failed case=%s step=%u lane=%u: %s\n",
-                    case_name, step, b, err);
-            TEST_ASSERT(false);
-            return false;
-        }
-        if (!test_metal_batch_restore(lanes[b], &f->before[b], case_name)) return false;
-    }
-
-    if (ds4_session_eval_batch(lanes, tokens, n_active, err, sizeof(err)) != 0) {
-        fprintf(stderr, "ds4-test: batch eval failed case=%s step=%u B=%u: %s\n",
-                case_name, step, n_active, err);
-        TEST_ASSERT(false);
-        return false;
-    }
-
-    float *got = malloc((size_t)f->vocab * sizeof(*got));
-    TEST_ASSERT(got != NULL);
-    if (!got) return false;
-    bool ok = true;
-    for (uint32_t b = 0; b < n_active; b++) {
-        const float *want = f->reference + (uint64_t)b * (uint32_t)f->vocab;
-        if (ds4_session_copy_logits(lanes[b], got, f->vocab) != f->vocab) {
-            TEST_ASSERT(false);
-            ok = false;
-            break;
-        }
-        if (memcmp(got, want, (size_t)f->vocab * sizeof(*got)) != 0) {
-            int at = 0;
-            while (at < f->vocab &&
-                   memcmp(&got[at], &want[at], sizeof(got[at])) == 0) at++;
-            uint32_t got_bits = 0, want_bits = 0;
-            if (at < f->vocab) {
-                memcpy(&got_bits, &got[at], sizeof(got_bits));
-                memcpy(&want_bits, &want[at], sizeof(want_bits));
-            }
-            fprintf(stderr,
-                    "ds4-test: Metal batch logits mismatch case=%s step=%u B=%u lane=%u session=%u elem=%d got=0x%08x want=0x%08x\n",
-                    case_name, step, n_active, b, active[b], at,
-                    got_bits, want_bits);
-            TEST_ASSERT(false);
-            ok = false;
-            break;
-        }
-        if (ds4_session_save_snapshot(lanes[b], &f->batch_after[b],
-                                      err, sizeof(err)) != 0) {
-            fprintf(stderr,
-                    "ds4-test: batch post-step snapshot failed case=%s step=%u lane=%u: %s\n",
-                    case_name, step, b, err);
-            TEST_ASSERT(false);
-            ok = false;
-            break;
-        }
-        const ds4_session_snapshot *serial = &f->serial_after[b];
-        const ds4_session_snapshot *batch = &f->batch_after[b];
-        if (serial->len != batch->len ||
-            memcmp(serial->ptr, batch->ptr, (size_t)serial->len) != 0) {
-            uint64_t at = 0;
-            const uint64_t common = serial->len < batch->len ? serial->len : batch->len;
-            while (at < common && serial->ptr[at] == batch->ptr[at]) at++;
-            fprintf(stderr,
-                    "ds4-test: Metal batch state mismatch case=%s step=%u B=%u lane=%u session=%u byte=%llu serial_len=%llu batch_len=%llu\n",
-                    case_name, step, n_active, b, active[b],
-                    (unsigned long long)at,
-                    (unsigned long long)serial->len,
-                    (unsigned long long)batch->len);
-            TEST_ASSERT(false);
-            ok = false;
-            break;
-        }
-        f->compared_logits += (uint64_t)f->vocab;
-    }
-    free(got);
-    return ok;
-}
-
-/* Input rejection must occur before any lane advances.  Full-context setup
- * would require another complete Metal graph/prefill, so the focused referee
- * covers the practical zero-work failures here and leaves capacity exhaustion
- * to the API validation unit layer. */
-static bool test_metal_batch_preflight_rejections(test_metal_batch_fixture *f) {
-    char err[160] = {0};
-    ds4_batch_lane_status st[2];
-    int token0 = ds4_session_argmax(f->session[0]);
-    int token1 = ds4_session_argmax(f->session[1]);
-
-    ds4_session *duplicate[2] = {f->session[0], f->session[0]};
-    int duplicate_tokens[2] = {token0, token0};
-    const int duplicate_pos = ds4_session_pos(f->session[0]);
-    TEST_ASSERT(ds4_session_eval_batch_status(duplicate, duplicate_tokens, 2,
-                                              st, err, sizeof(err)) != 0);
-    TEST_ASSERT(ds4_session_pos(f->session[0]) == duplicate_pos);
-    TEST_ASSERT(st[0] == DS4_BATCH_LANE_UNTOUCHED);
-    TEST_ASSERT(st[1] == DS4_BATCH_LANE_REJECTED);
-
-    ds4_session_invalidate(f->session[0]);
-    ds4_session *invalid[2] = {f->session[0], f->session[1]};
-    int invalid_tokens[2] = {token0, token1};
-    const int invalid_pos0 = ds4_session_pos(f->session[0]);
-    const int invalid_pos1 = ds4_session_pos(f->session[1]);
-    err[0] = '\0';
-    TEST_ASSERT(ds4_session_eval_batch_status(invalid, invalid_tokens, 2,
-                                              st, err, sizeof(err)) != 0);
-    TEST_ASSERT(ds4_session_pos(f->session[0]) == invalid_pos0);
-    TEST_ASSERT(ds4_session_pos(f->session[1]) == invalid_pos1);
-    TEST_ASSERT(st[0] == DS4_BATCH_LANE_REJECTED);
-    TEST_ASSERT(st[1] == DS4_BATCH_LANE_UNTOUCHED);
-
-    return test_metal_batch_restore(f->session[0], &f->base[0],
-                                    "invalid preflight reset") &&
-           test_metal_batch_restore(f->session[1], &f->base[1],
-                                    "invalid preflight peer reset");
-}
-
-static double test_metal_batch_timing_median(const double *values, uint32_t n) {
-    double sorted[12];
-    TEST_ASSERT(n > 0 && n <= 12);
-    if (n == 0 || n > 12) return 0.0;
-    memcpy(sorted, values, (size_t)n * sizeof(*sorted));
-    for (uint32_t i = 1; i < n; i++) {
-        const double v = sorted[i];
-        uint32_t j = i;
-        while (j > 0 && sorted[j - 1] > v) {
-            sorted[j] = sorted[j - 1];
-            j--;
-        }
-        sorted[j] = v;
-    }
-    return n & 1u ? sorted[n / 2u] :
-        (sorted[n / 2u - 1u] + sorted[n / 2u]) * 0.5;
-}
-
-static double test_metal_batch_timing_total(const double *values, uint32_t n) {
-    double total = 0.0;
-    for (uint32_t i = 0; i < n; i++) total += values[i];
-    return total;
-}
-
-static bool test_metal_batch_timing_trial(
-        test_metal_batch_fixture *f,
-        ds4_session **lanes,
-        const int *tokens,
-        uint32_t n_lanes,
-        bool batch,
-        double *elapsed) {
-    char err[160] = {0};
-    for (uint32_t b = 0; b < n_lanes; b++) {
-        if (!test_metal_batch_restore(lanes[b], &f->base[b],
-                                      "interleaved timing reset")) {
-            return false;
-        }
-    }
-    const double t0 = now_sec();
-    if (batch) {
-        if (ds4_session_eval_batch(lanes, tokens, n_lanes,
-                                   err, sizeof(err)) != 0) {
-            fprintf(stderr, "ds4-test: Metal batch timing eval failed: %s\n", err);
-            TEST_ASSERT(false);
-            return false;
-        }
-    } else {
-        for (uint32_t b = 0; b < n_lanes; b++) {
-            if (ds4_session_eval(lanes[b], tokens[b], err, sizeof(err)) != 0) {
-                fprintf(stderr,
-                        "ds4-test: Metal singleton timing eval failed lane=%u: %s\n",
-                        b, err);
-                TEST_ASSERT(false);
-                return false;
-            }
-        }
-    }
-    *elapsed = now_sec() - t0;
-    return true;
-}
-
-static bool test_metal_session_batch_interleaved_timing(
-        test_metal_batch_fixture *f) {
-    ds4_session *lanes[TEST_METAL_BATCH_MAX_LANES];
-    int tokens[TEST_METAL_BATCH_MAX_LANES];
-    for (uint32_t b = 0; b < TEST_METAL_BATCH_MAX_LANES; b++) {
-        lanes[b] = f->session[b];
-        if (!test_metal_batch_restore(lanes[b], &f->base[b],
-                                      "timing token reset")) return false;
-        tokens[b] = ds4_session_argmax(lanes[b]);
-    }
-
-    /* Untimed A and B fault weights, compile pipelines and establish the
-     * identical snapshot/token work used by every measured trial. */
-    double ignored = 0.0;
-    if (!test_metal_batch_timing_trial(
-            f, lanes, tokens, TEST_METAL_BATCH_MAX_LANES, false, &ignored) ||
-        !test_metal_batch_timing_trial(
-            f, lanes, tokens, TEST_METAL_BATCH_MAX_LANES, true, &ignored)) {
-        return false;
-    }
-
-    double a[6] = {0}, b[6] = {0};
-    double a_order[2][3] = {{0}}, b_order[2][3] = {{0}};
-    uint32_t na = 0, nb = 0;
-    uint32_t na_order[2] = {0}, nb_order[2] = {0};
-    for (uint32_t block = 0; block < 2; block++) {
-        /* block 0: ABABAB; block 1: BABABA. */
-        for (uint32_t trial = 0; trial < 6; trial++) {
-            const bool batch = ((trial + block) & 1u) != 0;
-            double elapsed = 0.0;
-            if (!test_metal_batch_timing_trial(
-                    f, lanes, tokens, TEST_METAL_BATCH_MAX_LANES,
-                    batch, &elapsed)) return false;
-            if (batch) {
-                b[nb++] = elapsed;
-                b_order[block][nb_order[block]++] = elapsed;
-            } else {
-                a[na++] = elapsed;
-                a_order[block][na_order[block]++] = elapsed;
-            }
-        }
-    }
-
-    const double a_total = test_metal_batch_timing_total(a, na);
-    const double b_total = test_metal_batch_timing_total(b, nb);
-    fprintf(stderr,
-            "ds4-test: Metal session batch timing B=8 fixed-work "
-            "A(singleton-set) total=%.3fs median=%.3fs "
-            "ABABAB(total=%.3fs median=%.3fs) BABABA(total=%.3fs median=%.3fs); "
-            "B(batch-set) total=%.3fs median=%.3fs "
-            "ABABAB(total=%.3fs median=%.3fs) BABABA(total=%.3fs median=%.3fs); "
-            "total_speedup=%.2fx\n",
-            a_total, test_metal_batch_timing_median(a, na),
-            test_metal_batch_timing_total(a_order[0], na_order[0]),
-            test_metal_batch_timing_median(a_order[0], na_order[0]),
-            test_metal_batch_timing_total(a_order[1], na_order[1]),
-            test_metal_batch_timing_median(a_order[1], na_order[1]),
-            b_total, test_metal_batch_timing_median(b, nb),
-            test_metal_batch_timing_total(b_order[0], nb_order[0]),
-            test_metal_batch_timing_median(b_order[0], nb_order[0]),
-            test_metal_batch_timing_total(b_order[1], nb_order[1]),
-            test_metal_batch_timing_median(b_order[1], nb_order[1]),
-            b_total > 0.0 ? a_total / b_total : 0.0);
-    return true;
-}
-
-static bool test_metal_shared_gate_up_timing_trial(
-        test_metal_batch_fixture *f,
-        ds4_session **lanes,
-        const int *tokens,
-        bool fused,
-        double *elapsed) {
-    const char *disable = "DS4_METAL_DISABLE_SHARED_GATE_UP_DECODE_BATCH_FUSION";
-    if (fused) unsetenv(disable);
-    else setenv(disable, "1", 1);
-
-    for (uint32_t b = 0; b < TEST_METAL_BATCH_MAX_LANES; b++) {
-        if (!test_metal_batch_restore(lanes[b], &f->base[b],
-                                      "shared gate/up timing reset")) {
-            return false;
-        }
-    }
-    char err[160] = {0};
-    const double t0 = now_sec();
-    if (ds4_session_eval_batch(lanes, tokens,
-                               TEST_METAL_BATCH_MAX_LANES,
-                               err, sizeof(err)) != 0) {
-        fprintf(stderr,
-                "ds4-test: shared gate/up %s batch timing eval failed: %s\n",
-                fused ? "fused" : "decomposed", err);
-        TEST_ASSERT(false);
-        return false;
-    }
-    *elapsed = now_sec() - t0;
-    return true;
-}
-
-static bool test_metal_shared_gate_up_interleaved_timing(
-        test_metal_batch_fixture *f) {
-    const char *disable = "DS4_METAL_DISABLE_SHARED_GATE_UP_DECODE_BATCH_FUSION";
-    char *saved_disable = test_save_env(disable);
-    ds4_session *lanes[TEST_METAL_BATCH_MAX_LANES];
-    int tokens[TEST_METAL_BATCH_MAX_LANES];
-    bool ok = true;
-    for (uint32_t b = 0; b < TEST_METAL_BATCH_MAX_LANES; b++) {
-        lanes[b] = f->session[b];
-        if (!test_metal_batch_restore(lanes[b], &f->base[b],
-                                      "shared gate/up timing token reset")) {
-            ok = false;
-            goto done;
-        }
-        tokens[b] = ds4_session_argmax(lanes[b]);
-    }
-
-    /* Untimed full-eval warmups fault/compile both integration paths. */
-    double ignored = 0.0;
-    if (!test_metal_shared_gate_up_timing_trial(
-            f, lanes, tokens, true, &ignored) ||
-        !test_metal_shared_gate_up_timing_trial(
-            f, lanes, tokens, false, &ignored)) {
-        ok = false;
-        goto done;
-    }
-
-    double fused[6] = {0}, decomposed[6] = {0};
-    double fused_order[2][3] = {{0}}, decomposed_order[2][3] = {{0}};
-    uint32_t nf = 0, nd = 0;
-    uint32_t nf_order[2] = {0}, nd_order[2] = {0};
-    for (uint32_t block = 0; block < 2; block++) {
-        /* block 0: FDFDFD; block 1: DFDFDF. */
-        for (uint32_t trial = 0; trial < 6; trial++) {
-            const bool use_fused = ((trial + block) & 1u) == 0;
-            double elapsed = 0.0;
-            if (!test_metal_shared_gate_up_timing_trial(
-                    f, lanes, tokens, use_fused, &elapsed)) {
-                ok = false;
-                goto done;
-            }
-            if (use_fused) {
-                fused[nf++] = elapsed;
-                fused_order[block][nf_order[block]++] = elapsed;
-            } else {
-                decomposed[nd++] = elapsed;
-                decomposed_order[block][nd_order[block]++] = elapsed;
-            }
-        }
-    }
-
-    const double fused_total = test_metal_batch_timing_total(fused, nf);
-    const double decomposed_total =
-        test_metal_batch_timing_total(decomposed, nd);
-    fprintf(stderr,
-            "ds4-test: Metal shared gate/up full-batch timing B=8 fixed-work "
-            "F(fused) total=%.3fs median=%.3fs "
-            "FDFDFD(total=%.3fs median=%.3fs) DFDFDF(total=%.3fs median=%.3fs); "
-            "D(decomposed) total=%.3fs median=%.3fs "
-            "FDFDFD(total=%.3fs median=%.3fs) DFDFDF(total=%.3fs median=%.3fs); "
-            "fused_speedup=%.2fx\n",
-            fused_total, test_metal_batch_timing_median(fused, nf),
-            test_metal_batch_timing_total(fused_order[0], nf_order[0]),
-            test_metal_batch_timing_median(fused_order[0], nf_order[0]),
-            test_metal_batch_timing_total(fused_order[1], nf_order[1]),
-            test_metal_batch_timing_median(fused_order[1], nf_order[1]),
-            decomposed_total,
-            test_metal_batch_timing_median(decomposed, nd),
-            test_metal_batch_timing_total(
-                decomposed_order[0], nd_order[0]),
-            test_metal_batch_timing_median(
-                decomposed_order[0], nd_order[0]),
-            test_metal_batch_timing_total(
-                decomposed_order[1], nd_order[1]),
-            test_metal_batch_timing_median(
-                decomposed_order[1], nd_order[1]),
-            fused_total > 0.0 ? decomposed_total / fused_total : 0.0);
-
-done:
-    test_restore_env(disable, saved_disable);
-    return ok;
-}
-
-static void test_metal_session_batch_referee_impl(
-        bool run_timing, bool run_shared_gate_up_timing) {
-    ds4_engine *engine = test_get_engine(false);
-    if (!engine) return;
-    if (ds4_engine_has_mtp(engine) || test_env_bool("DS4_TEST_SSD_STREAMING")) {
-        fprintf(stderr,
-                "ds4-test: metal-session-batch skipped (requires non-streaming Metal with MTP disabled)\n");
+/* Same invariant as the MTP depth smoke, but for the DSpark support model.  This
+ * is separate from the fixture because it teacher-forces every committed token
+ * through normal decode and directly checks that DSpark never commits a token
+ * that was not near the target argmax. */
+static void test_dspark_verify_depth(void) {
+    const char *support = getenv("DS4_TEST_DSPARK");
+    if (!support || !support[0]) {
+        fprintf(stderr, "ds4-test: dspark-verify-depth skipped (set DS4_TEST_DSPARK to a DSpark support GGUF)\n");
         return;
     }
 
-    test_metal_batch_fixture f = {0};
-    f.vocab = ds4_engine_vocab_size(engine);
-    TEST_ASSERT(f.vocab > 0);
-    if (f.vocab <= 0) return;
-    f.reference = malloc((size_t)TEST_METAL_BATCH_MAX_LANES *
-                         (size_t)f.vocab * sizeof(*f.reference));
-    TEST_ASSERT(f.reference != NULL);
-    if (!f.reference) return;
+    char *saved_scheduler = test_save_env("DS4_DSPARK_SCHEDULER");
+    setenv("DS4_DSPARK_SCHEDULER", "0", 1);
 
-    static const char *subjects[TEST_METAL_BATCH_MAX_LANES] = {
-        "amber", "birch", "cobalt", "delta", "ember", "fjord", "garnet", "harbor",
-    };
-    char err[160] = {0};
-    bool ready = true;
-    for (uint32_t i = 0; i < TEST_METAL_BATCH_MAX_LANES && ready; i++) {
-        TEST_ASSERT(ds4_session_create(&f.session[i], engine, 256) == 0);
-        if (!f.session[i]) { ready = false; break; }
-
-        char prompt_text[512];
-        int used = snprintf(prompt_text, sizeof(prompt_text),
-                            "Return the word %s and then its index %u. Context markers:",
-                            subjects[i], i);
-        for (uint32_t r = 0; r <= i && used > 0 && used < (int)sizeof(prompt_text); r++) {
-            used += snprintf(prompt_text + used, sizeof(prompt_text) - (size_t)used,
-                             " %s-%u", subjects[i], r);
-        }
-        ds4_tokens prompt = {0};
-        ds4_encode_chat_prompt(engine, "", prompt_text, DS4_THINK_NONE, &prompt);
-        TEST_ASSERT(prompt.len > 0 && prompt.len < 240);
-        if (prompt.len <= 0 || prompt.len >= 240 ||
-            ds4_session_sync(f.session[i], &prompt, err, sizeof(err)) != 0 ||
-            ds4_session_save_snapshot(f.session[i], &f.base[i], err, sizeof(err)) != 0) {
-            fprintf(stderr, "ds4-test: Metal batch fixture lane %u failed: %s\n", i, err);
-            TEST_ASSERT(false);
-            ready = false;
-        }
-        if (i > 0) TEST_ASSERT(ds4_session_pos(f.session[i]) != ds4_session_pos(f.session[i - 1]));
-        ds4_tokens_free(&prompt);
-    }
-
-    if (ready) ready = test_metal_batch_preflight_rejections(&f);
-
-    /* Untimed correctness warmup faults model pages and compiles/executes both
-     * paths.  Performance measurement, when explicitly selected, is a later
-     * phase and never reuses these correctness timings. */
-    if (ready) {
-        uint32_t warm[TEST_METAL_BATCH_MAX_LANES];
-        for (uint32_t i = 0; i < TEST_METAL_BATCH_MAX_LANES; i++) warm[i] = i;
-        ready = test_metal_batch_compare_step(&f, warm,
-                                               TEST_METAL_BATCH_MAX_LANES,
-                                               "untimed warmup", 0);
-        f.compared_logits = 0;
-    }
-
-    /* Every B, with a deterministic reorder and two autoregressive steps.
-     * Positions/KV differ across lanes, and reordered session pointers prove
-     * batch rows are not accidentally tied to allocation order. */
-    for (uint32_t B = 2; ready && B <= TEST_METAL_BATCH_MAX_LANES; B++) {
-        uint32_t active[TEST_METAL_BATCH_MAX_LANES];
-        for (uint32_t i = 0; i < TEST_METAL_BATCH_MAX_LANES; i++) {
-            if (!test_metal_batch_restore(f.session[i], &f.base[i], "B reset")) {
-                ready = false;
-                break;
-            }
-        }
-        for (uint32_t b = 0; b < B; b++) active[b] = (B - 1u - b) * 3u % B;
-        /* Multiplication by three is not a permutation when B is divisible by
-         * three; repair duplicates with a simple reverse order in those cases. */
-        if (B % 3u == 0) for (uint32_t b = 0; b < B; b++) active[b] = B - 1u - b;
-        for (uint32_t step = 0; ready && step < 2; step++) {
-            ready = test_metal_batch_compare_step(&f, active, B, "reordered", step);
-        }
-    }
-
-    /* Duplicate content cannot use duplicate session pointers (the API
-     * correctly rejects those), so restore the same lane-0 snapshot into
-     * distinct graphs.  B=2 covers the minimum and B=8 maximal collision. */
-    const uint32_t duplicate_sizes[] = {2, 8};
-    for (uint32_t ci = 0; ready && ci < 2; ci++) {
-        const uint32_t B = duplicate_sizes[ci];
-        uint32_t active[TEST_METAL_BATCH_MAX_LANES];
-        for (uint32_t b = 0; b < B; b++) {
-            active[b] = b;
-            ready = test_metal_batch_restore(f.session[b], &f.base[0], "duplicate reset");
-            if (!ready) break;
-        }
-        if (ready) ready = test_metal_batch_compare_step(&f, active, B, "duplicate", 0);
-    }
-
-    /* Mid-flight churn: stable session identities join, reorder and retire.
-     * A retired lane is left untouched; a joining lane starts from its own
-     * distinct prefilled frontier. */
-    static const uint32_t churn[][TEST_METAL_BATCH_MAX_LANES] = {
-        {0, 1},
-        {0, 1, 2, 3},
-        {3, 0, 2, 4},
-        {4, 7, 3, 5, 6},
-        {6, 4, 5},
-    };
-    static const uint32_t churn_n[] = {2, 4, 4, 5, 3};
-    for (uint32_t i = 0; ready && i < TEST_METAL_BATCH_MAX_LANES; i++) {
-        ready = test_metal_batch_restore(f.session[i], &f.base[i], "churn reset");
-    }
-    for (uint32_t step = 0; ready && step < sizeof(churn_n) / sizeof(churn_n[0]); step++) {
-        ready = test_metal_batch_compare_step(&f, churn[step], churn_n[step],
-                                              "churn", step);
-    }
-
-    if (ready) {
-        fprintf(stderr,
-                "ds4-test: Metal session batch referee compared=%llu logits\n",
-                (unsigned long long)f.compared_logits);
-    }
-    if (ready && run_timing) {
-        ready = test_metal_session_batch_interleaved_timing(&f);
-    }
-    if (ready && run_shared_gate_up_timing) {
-        ready = test_metal_shared_gate_up_interleaved_timing(&f);
-    }
-
-    for (uint32_t i = 0; i < TEST_METAL_BATCH_MAX_LANES; i++) {
-        ds4_session_snapshot_free(&f.batch_after[i]);
-        ds4_session_snapshot_free(&f.serial_after[i]);
-        ds4_session_snapshot_free(&f.before[i]);
-        ds4_session_snapshot_free(&f.base[i]);
-        ds4_session_free(f.session[i]);
-    }
-    free(f.reference);
-}
-
-static void test_metal_session_batch_referee(void) {
-    test_metal_session_batch_referee_impl(false, false);
-}
-
-static void test_metal_session_batch_timing(void) {
-    test_metal_session_batch_referee_impl(true, false);
-}
-
-static void test_metal_shared_gate_up_batch_timing(void) {
-    test_metal_session_batch_referee_impl(false, true);
-}
-
-/* Long-context sibling of test_metal_batch_compare_step.  Execute the shared
- * batch first, then restore and referee each lane serially.  This keeps only
- * one batch and one serial post-step snapshot live at a time; at a 4K frontier
- * those payloads are large enough that retaining three snapshots per lane is
- * needlessly expensive.  When common_before is non-NULL every active lane is
- * reset to that shared frontier, otherwise the current per-lane frontiers are
- * captured for a mid-flight churn step. */
-static bool test_metal_batch_compare_step_compact(
-        test_metal_batch_fixture *f,
-        const uint32_t *active,
-        uint32_t n_active,
-        const ds4_session_snapshot *common_before,
-        const char *case_name,
-        uint32_t step) {
-    ds4_session *lanes[TEST_METAL_BATCH_MAX_LANES] = {0};
-    ds4_session_snapshot before[TEST_METAL_BATCH_MAX_LANES] = {0};
-    ds4_session_snapshot batch_after = {0};
-    ds4_session_snapshot serial_after = {0};
-    int tokens[TEST_METAL_BATCH_MAX_LANES] = {0};
-    char err[160] = {0};
-    bool ok = true;
-
-    TEST_ASSERT(n_active >= 2 && n_active <= TEST_METAL_BATCH_MAX_LANES);
-    if (n_active < 2 || n_active > TEST_METAL_BATCH_MAX_LANES) return false;
-    for (uint32_t b = 0; b < n_active; b++) {
-        TEST_ASSERT(active[b] < TEST_METAL_BATCH_MAX_LANES);
-        if (active[b] >= TEST_METAL_BATCH_MAX_LANES) {
-            ok = false;
-            goto done;
-        }
-        lanes[b] = f->session[active[b]];
-        if (common_before) {
-            if (!test_metal_batch_restore(lanes[b], common_before, case_name)) {
-                ok = false;
-                goto done;
-            }
-        } else if (ds4_session_save_snapshot(lanes[b], &before[b],
-                                             err, sizeof(err)) != 0) {
-            fprintf(stderr,
-                    "ds4-test: Metal 4K batch pre-step snapshot failed case=%s step=%u lane=%u: %s\n",
-                    case_name, step, b, err);
-            TEST_ASSERT(false);
-            ok = false;
-            goto done;
-        }
-        tokens[b] = ds4_session_argmax(lanes[b]);
-    }
-
-    if (ds4_session_eval_batch(lanes, tokens, n_active, err, sizeof(err)) != 0) {
-        fprintf(stderr, "ds4-test: Metal 4K batch eval failed case=%s step=%u B=%u: %s\n",
-                case_name, step, n_active, err);
-        TEST_ASSERT(false);
-        ok = false;
-        goto done;
-    }
-
-    float *serial_logits = malloc((size_t)f->vocab * sizeof(*serial_logits));
-    TEST_ASSERT(serial_logits != NULL);
-    if (!serial_logits) {
-        ok = false;
-        goto done;
-    }
-    for (uint32_t b = 0; b < n_active; b++) {
-        float *batch_logits = f->reference + (uint64_t)b * (uint32_t)f->vocab;
-        TEST_ASSERT(ds4_session_copy_logits(lanes[b], batch_logits, f->vocab) == f->vocab);
-        if (ds4_session_save_snapshot(lanes[b], &batch_after,
-                                      err, sizeof(err)) != 0) {
-            fprintf(stderr,
-                    "ds4-test: Metal 4K batch post-step snapshot failed case=%s step=%u lane=%u: %s\n",
-                    case_name, step, b, err);
-            TEST_ASSERT(false);
-            ok = false;
-            break;
-        }
-
-        const ds4_session_snapshot *restore = common_before ? common_before : &before[b];
-        if (!test_metal_batch_restore(lanes[b], restore, case_name)) {
-            ok = false;
-            break;
-        }
-        if (ds4_session_eval(lanes[b], tokens[b], err, sizeof(err)) != 0) {
-            fprintf(stderr,
-                    "ds4-test: Metal 4K singleton eval failed case=%s step=%u lane=%u: %s\n",
-                    case_name, step, b, err);
-            TEST_ASSERT(false);
-            ok = false;
-            break;
-        }
-        TEST_ASSERT(ds4_session_copy_logits(lanes[b], serial_logits, f->vocab) == f->vocab);
-        if (memcmp(serial_logits, batch_logits,
-                   (size_t)f->vocab * sizeof(*serial_logits)) != 0) {
-            int at = 0;
-            while (at < f->vocab &&
-                   memcmp(&serial_logits[at], &batch_logits[at],
-                          sizeof(serial_logits[at])) == 0) at++;
-            uint32_t serial_bits = 0, batch_bits = 0;
-            if (at < f->vocab) {
-                memcpy(&serial_bits, &serial_logits[at], sizeof(serial_bits));
-                memcpy(&batch_bits, &batch_logits[at], sizeof(batch_bits));
-            }
-            fprintf(stderr,
-                    "ds4-test: Metal 4K batch logits mismatch case=%s step=%u B=%u lane=%u session=%u elem=%d serial=0x%08x batch=0x%08x\n",
-                    case_name, step, n_active, b, active[b], at,
-                    serial_bits, batch_bits);
-            TEST_ASSERT(false);
-            ok = false;
-            break;
-        }
-        if (ds4_session_save_snapshot(lanes[b], &serial_after,
-                                      err, sizeof(err)) != 0) {
-            fprintf(stderr,
-                    "ds4-test: Metal 4K singleton post-step snapshot failed case=%s step=%u lane=%u: %s\n",
-                    case_name, step, b, err);
-            TEST_ASSERT(false);
-            ok = false;
-            break;
-        }
-        if (serial_after.len != batch_after.len ||
-            memcmp(serial_after.ptr, batch_after.ptr,
-                   (size_t)serial_after.len) != 0) {
-            uint64_t at = 0;
-            const uint64_t common = serial_after.len < batch_after.len
-                ? serial_after.len : batch_after.len;
-            while (at < common && serial_after.ptr[at] == batch_after.ptr[at]) at++;
-            fprintf(stderr,
-                    "ds4-test: Metal 4K batch state mismatch case=%s step=%u B=%u lane=%u session=%u byte=%llu serial_len=%llu batch_len=%llu\n",
-                    case_name, step, n_active, b, active[b],
-                    (unsigned long long)at,
-                    (unsigned long long)serial_after.len,
-                    (unsigned long long)batch_after.len);
-            TEST_ASSERT(false);
-            ok = false;
-            break;
-        }
-        f->compared_logits += (uint64_t)f->vocab;
-    }
-    free(serial_logits);
-
-done:
-    for (uint32_t b = 0; b < n_active; b++) {
-        ds4_session_snapshot_free(&before[b]);
-    }
-    ds4_session_snapshot_free(&batch_after);
-    ds4_session_snapshot_free(&serial_after);
-    return ok;
-}
-
-static void test_metal_session_batch_4k_referee(void) {
-    enum {
-        /* Decode switches from dense compressed attention to indexer score +
-         * fixed top-k once a ratio-4 layer has more than 1024 compressed rows.
-         * 4112 / 4 = 1028, so the very next token is unambiguously on that path. */
-        TEST_METAL_BATCH_4K_TOKENS = 4112,
-        TEST_METAL_BATCH_4K_CTX = 4352,
-        TEST_METAL_BATCH_INDEXER_THRESHOLD = 1024,
-        TEST_METAL_BATCH_INDEXER_MAX_TOP_K = 1024,
-    };
-
-    const char *sparse_threshold_env =
-        getenv("DS4_METAL_DECODE_INDEXER_SPARSE_THRESHOLD");
-    if (sparse_threshold_env && sparse_threshold_env[0] &&
-        strcmp(sparse_threshold_env, "1024") != 0) {
-        fprintf(stderr,
-                "ds4-test: metal-session-batch-4k skipped "
-                "(requires default/1024 decode indexer sparse threshold, got %s)\n",
-                sparse_threshold_env);
-        return;
-    }
-
-    ds4_engine *engine = test_get_engine(false);
-    if (!engine) return;
-    if (!ds4_engine_decode_batch_supported(engine)) {
-        fprintf(stderr,
-                "ds4-test: metal-session-batch-4k skipped (requires supported non-streaming Metal batch engine with MTP disabled)\n");
-        return;
-    }
-
-    uint32_t ratio4_layer = UINT32_MAX;
-    const int n_layer = ds4_engine_layer_count(engine);
-    for (int il = 0; il < n_layer; il++) {
-        if (ds4_engine_layer_compress_ratio(engine, (uint32_t)il) == 4) {
-            ratio4_layer = (uint32_t)il;
-            break;
-        }
-    }
-    if (ratio4_layer == UINT32_MAX) {
-        fprintf(stderr,
-                "ds4-test: metal-session-batch-4k skipped (model has no ratio-4 indexed-attention layer)\n");
-        return;
-    }
-
-    test_metal_batch_fixture f = {0};
-    ds4_tokens seed = {0};
+    ds4_engine *engine = test_open_dspark_engine(support);
     ds4_tokens prompt = {0};
-    f.vocab = ds4_engine_vocab_size(engine);
-    TEST_ASSERT(f.vocab > 0);
-    if (f.vocab <= 0) goto cleanup;
-    f.reference = malloc((size_t)TEST_METAL_BATCH_MAX_LANES *
-                         (size_t)f.vocab * sizeof(*f.reference));
-    TEST_ASSERT(f.reference != NULL);
-    if (!f.reference) goto cleanup;
+    int *spec = NULL;
 
-    char err[160] = {0};
-    bool ready = ds4_session_create(&f.session[0], engine,
-                                    TEST_METAL_BATCH_4K_CTX) == 0;
-    TEST_ASSERT(ready && f.session[0] != NULL);
-    if (ready) {
-        ds4_tokenize_text(engine,
-                          " indexer referee alpha beta gamma delta epsilon",
-                          &seed);
-        TEST_ASSERT(seed.len > 0);
-        ready = seed.len > 0;
-    }
-    for (int i = 0; ready && i < TEST_METAL_BATCH_4K_TOKENS; i++) {
-        ds4_tokens_push(&prompt, seed.v[i % seed.len]);
-    }
+    if (engine) {
+        const int draft_depth = ds4_engine_mtp_draft_tokens(engine);
+        TEST_ASSERT(draft_depth > 2);
 
-    const double prefill_t0 = now_sec();
-    if (ready && (ds4_session_sync(f.session[0], &prompt,
-                                   err, sizeof(err)) != 0 ||
-                  ds4_session_save_snapshot(f.session[0], &f.base[0],
-                                            err, sizeof(err)) != 0)) {
-        fprintf(stderr, "ds4-test: Metal 4K base fixture failed: %s\n", err);
-        TEST_ASSERT(false);
-        ready = false;
-    }
-    const double prefill_sec = now_sec() - prefill_t0;
-    if (ready) {
-        const int pos = ds4_session_pos(f.session[0]);
-        const uint32_t ratio =
-            ds4_engine_layer_compress_ratio(engine, ratio4_layer);
-        TEST_ASSERT(pos == TEST_METAL_BATCH_4K_TOKENS);
-        TEST_ASSERT(ratio == 4);
-        /* Public position and model compression metadata prove this fixture has
-         * 1028 completed compressed rows.  That exceeds both the required
-         * 1024-row sparse threshold and the largest configured top-k among the
-         * supported shapes (1024), rather than merely testing another long
-         * dense-attention token. */
-        const uint32_t compressed_rows = (uint32_t)pos / ratio;
-        TEST_ASSERT(compressed_rows > TEST_METAL_BATCH_INDEXER_THRESHOLD);
-        TEST_ASSERT(compressed_rows > TEST_METAL_BATCH_INDEXER_MAX_TOP_K);
-        fprintf(stderr,
-                "ds4-test: Metal 4K fixture pos=%d ratio4_layer=%u compressed_rows=%u snapshot=%.1f MiB prefill=%.3fs\n",
-                pos, ratio4_layer, compressed_rows,
-                (double)f.base[0].len / (1024.0 * 1024.0), prefill_sec);
-    }
+        ds4_chat_begin(engine, &prompt);
+        ds4_chat_append_message(engine, &prompt, "user", test_mtp_copy_prompt());
+        ds4_chat_append_assistant_prefix(engine, &prompt, DS4_THINK_NONE);
+        TEST_ASSERT(prompt.len > 0);
 
-    /* Prefill exactly once.  Every other graph starts by restoring the same
-     * serialized 4112-token frontier, avoiding seven redundant long prefills. */
-    for (uint32_t i = 1; ready && i < TEST_METAL_BATCH_MAX_LANES; i++) {
-        if (ds4_session_create(&f.session[i], engine,
-                               TEST_METAL_BATCH_4K_CTX) != 0 ||
-            !f.session[i] ||
-            !test_metal_batch_restore(f.session[i], &f.base[0],
-                                      "4K clone")) {
-            TEST_ASSERT(false);
-            ready = false;
+        spec = malloc((size_t)TEST_DSPARK_MAXGEN * sizeof(*spec));
+        TEST_ASSERT(spec != NULL);
+        if (draft_depth > 2 && spec && prompt.len > 0) {
+            int nspec = 0, max_chunk = 0;
+            const bool ok_spec = test_mtp_capture_speculative(engine, &prompt,
+                                                              TEST_DSPARK_MAXGEN,
+                                                              spec, &nspec,
+                                                              &max_chunk);
+            TEST_ASSERT(ok_spec);
+            TEST_ASSERT(max_chunk > 1);
+            TEST_ASSERT(nspec > 64);
+
+            float worst_gap = 0.0f;
+            int worst_at = -1;
+            const bool ok_check = test_mtp_worst_argmax_gap(engine, &prompt,
+                                                            spec, nspec,
+                                                            &worst_gap,
+                                                            &worst_at);
+            TEST_ASSERT(ok_check);
+            fprintf(stderr,
+                    "ds4-test: dspark-verify-depth nspec=%d max_chunk=%d draft_depth=%d worst_argmax_gap=%.3f at=%d\n",
+                    nspec, max_chunk, draft_depth, worst_gap, worst_at);
+            TEST_ASSERT(worst_gap <= 2.0f);
         }
-        if (ready) TEST_ASSERT(ds4_session_pos(f.session[i]) == TEST_METAL_BATCH_4K_TOKENS);
     }
 
-    /* One exact state/logit comparison for every supported batch width.  The
-     * reverse order catches accidental coupling between batch row and session
-     * allocation order without doubling the expensive long-context workload. */
-    for (uint32_t B = 2; ready && B <= TEST_METAL_BATCH_MAX_LANES; B++) {
-        uint32_t active[TEST_METAL_BATCH_MAX_LANES];
-        for (uint32_t b = 0; b < B; b++) active[b] = B - 1u - b;
-        ready = test_metal_batch_compare_step_compact(
-            &f, active, B, &f.base[0], "4K reordered", B);
-    }
-
-    /* A small genuine mid-flight churn: lanes 0/1 advance, two lanes join at
-     * the next step in a different order, then one retires while lane 4 joins.
-     * The compact referee snapshots each current frontier before the shared
-     * eval, so joining/reordering cannot silently reset established lanes. */
-    static const uint32_t churn[][TEST_METAL_BATCH_MAX_LANES] = {
-        {0, 1},
-        {1, 3, 0, 2},
-        {3, 1, 4},
-    };
-    static const uint32_t churn_n[] = {2, 4, 3};
-    for (uint32_t i = 0; ready && i < TEST_METAL_BATCH_MAX_LANES; i++) {
-        ready = test_metal_batch_restore(f.session[i], &f.base[0],
-                                         "4K churn reset");
-    }
-    for (uint32_t step = 0; ready && step < sizeof(churn_n) / sizeof(churn_n[0]); step++) {
-        ready = test_metal_batch_compare_step_compact(
-            &f, churn[step], churn_n[step], NULL, "4K churn", step);
-    }
-
-    if (ready) {
-        fprintf(stderr,
-                "ds4-test: Metal 4K session batch referee compared=%llu logits\n",
-                (unsigned long long)f.compared_logits);
-    }
-
+    free(spec);
     ds4_tokens_free(&prompt);
-    ds4_tokens_free(&seed);
-cleanup:
-    for (uint32_t i = 0; i < TEST_METAL_BATCH_MAX_LANES; i++) {
-        ds4_session_free(f.session[i]);
-    }
-    ds4_session_snapshot_free(&f.base[0]);
-    free(f.reference);
+    ds4_engine_close(engine);
+    test_restore_env("DS4_DSPARK_SCHEDULER", saved_scheduler);
 }
-
-/* Lane-local failure recovery referee (DS4_TEST_DECODE_BATCH_FAIL injection).
- *
- * Proves the blast-radius contract of ds4_session_eval_batch_status(): an
- * injected failure attributed to lane k errors ONLY lane k, and every other
- * lane's logits and state stay BITWISE identical to a run without the
- * injection.  The recovery emulated here is exactly the server worker-loop
- * policy: FAILED lanes error, everything else falls back to a singleton eval
- * of the already-sampled pending token, and the culprit retires while the
- * survivors keep batching. */
-#define TEST_FAULT_LANES 4u
-#define TEST_FAULT_STEPS 4u
-#define TEST_FAULT_FAIL_STEP 2u   /* 0-based reference step of the injection */
-#define TEST_FAULT_FAIL_LANE 1u   /* batch-relative culprit lane */
-
-static void test_metal_session_batch_fault_referee(void) {
-    ds4_engine *engine = test_get_engine(false);
-    if (!engine) return;
-    if (!ds4_engine_decode_batch_supported(engine)) {
-        fprintf(stderr,
-                "ds4-test: metal-session-batch-fault skipped (requires supported non-streaming Metal batch engine with MTP disabled)\n");
-        return;
-    }
-    unsetenv("DS4_TEST_DECODE_BATCH_FAIL");
-
-    const int vocab = ds4_engine_vocab_size(engine);
-    TEST_ASSERT(vocab > 0);
-    if (vocab <= 0) return;
-
-    ds4_session *session[TEST_FAULT_LANES] = {0};
-    ds4_session_snapshot base[TEST_FAULT_LANES] = {0};
-    int ref_tokens[TEST_FAULT_STEPS][TEST_FAULT_LANES];
-    float *ref = malloc((size_t)TEST_FAULT_STEPS * TEST_FAULT_LANES *
-                        (size_t)vocab * sizeof(*ref));
-    float *got = malloc((size_t)vocab * sizeof(*got));
-    TEST_ASSERT(ref != NULL && got != NULL);
-    if (!ref || !got) goto cleanup;
-
-    static const char *subjects[TEST_FAULT_LANES] = {
-        "quartz", "raven", "sable", "tundra",
-    };
-    char err[160] = {0};
-    bool ready = true;
-    for (uint32_t i = 0; i < TEST_FAULT_LANES && ready; i++) {
-        TEST_ASSERT(ds4_session_create(&session[i], engine, 256) == 0);
-        if (!session[i]) { ready = false; break; }
-        char prompt_text[512];
-        int used = snprintf(prompt_text, sizeof(prompt_text),
-                            "Return the word %s and then its index %u. Context markers:",
-                            subjects[i], i);
-        for (uint32_t r = 0; r <= i && used > 0 && used < (int)sizeof(prompt_text); r++) {
-            used += snprintf(prompt_text + used, sizeof(prompt_text) - (size_t)used,
-                             " %s-%u", subjects[i], r);
-        }
-        ds4_tokens prompt = {0};
-        ds4_encode_chat_prompt(engine, "", prompt_text, DS4_THINK_NONE, &prompt);
-        TEST_ASSERT(prompt.len > 0 && prompt.len < 240);
-        if (prompt.len <= 0 || prompt.len >= 240 ||
-            ds4_session_sync(session[i], &prompt, err, sizeof(err)) != 0 ||
-            ds4_session_save_snapshot(session[i], &base[i], err, sizeof(err)) != 0) {
-            fprintf(stderr, "ds4-test: fault referee lane %u fixture failed: %s\n",
-                    i, err);
-            TEST_ASSERT(false);
-            ready = false;
-        }
-        ds4_tokens_free(&prompt);
-    }
-    if (!ready) goto cleanup;
-
-    /* Reference: TEST_FAULT_STEPS clean batched steps over all lanes,
-     * recording each lane's argmax continuation and full logits. */
-    for (uint32_t step = 0; ready && step < TEST_FAULT_STEPS; step++) {
-        ds4_session *lanes[TEST_FAULT_LANES];
-        int tokens[TEST_FAULT_LANES];
-        ds4_batch_lane_status st[TEST_FAULT_LANES];
-        for (uint32_t b = 0; b < TEST_FAULT_LANES; b++) {
-            lanes[b] = session[b];
-            tokens[b] = ds4_session_argmax(session[b]);
-            ref_tokens[step][b] = tokens[b];
-        }
-        if (ds4_session_eval_batch_status(lanes, tokens, TEST_FAULT_LANES,
-                                          st, err, sizeof(err)) != 0) {
-            fprintf(stderr, "ds4-test: fault referee reference step %u failed: %s\n",
-                    step, err);
-            TEST_ASSERT(false);
-            ready = false;
-            break;
-        }
-        for (uint32_t b = 0; b < TEST_FAULT_LANES; b++) {
-            TEST_ASSERT(st[b] == DS4_BATCH_LANE_OK);
-            float *dst = ref + ((size_t)step * TEST_FAULT_LANES + b) * (size_t)vocab;
-            TEST_ASSERT(ds4_session_copy_logits(session[b], dst, vocab) == vocab);
-        }
-    }
-    if (!ready) goto cleanup;
-
-    for (uint32_t i = 0; i < TEST_FAULT_LANES && ready; i++) {
-        ready = test_metal_batch_restore(session[i], &base[i], "fault base reset");
-    }
-    if (!ready) goto cleanup;
-
-    /* Injected run, "solo" mode: the third batched call while the variable is
-     * set (== reference step TEST_FAULT_FAIL_STEP) rejects the culprit lane,
-     * whose singleton fallback then also fails — the full real-failure chain.
-     * Survivors must match the reference bitwise at every step, through the
-     * fallback step and the shrunken batch afterwards. */
-    TEST_ASSERT(setenv("DS4_TEST_DECODE_BATCH_FAIL", "1:3:solo", 1) == 0);
-    {
-        ds4_session *act[TEST_FAULT_LANES];
-        uint32_t act_id[TEST_FAULT_LANES];
-        uint32_t n_act = TEST_FAULT_LANES;
-        for (uint32_t b = 0; b < TEST_FAULT_LANES; b++) {
-            act[b] = session[b];
-            act_id[b] = b;
-        }
-        for (uint32_t step = 0; ready && step < TEST_FAULT_STEPS; step++) {
-            int tokens[TEST_FAULT_LANES];
-            int pos_before[TEST_FAULT_LANES];
-            ds4_batch_lane_status st[TEST_FAULT_LANES];
-            for (uint32_t b = 0; b < n_act; b++) {
-                tokens[b] = ds4_session_argmax(act[b]);
-                TEST_ASSERT(tokens[b] == ref_tokens[step][act_id[b]]);
-                pos_before[b] = ds4_session_pos(act[b]);
-            }
-            err[0] = '\0';
-            const int rc = ds4_session_eval_batch_status(act, tokens, n_act,
-                                                         st, err, sizeof(err));
-            if (step == TEST_FAULT_FAIL_STEP) {
-                TEST_ASSERT(rc != 0);
-                for (uint32_t b = 0; b < n_act; b++) {
-                    TEST_ASSERT(st[b] == (b == TEST_FAULT_FAIL_LANE ?
-                                          DS4_BATCH_LANE_REJECTED :
-                                          DS4_BATCH_LANE_UNTOUCHED));
-                    TEST_ASSERT(ds4_session_pos(act[b]) == pos_before[b]);
-                }
-                /* Server-policy fallback: singleton eval for every
-                 * non-FAILED lane; the culprit errors lane-locally. */
-                for (uint32_t b = 0; ready && b < n_act; b++) {
-                    err[0] = '\0';
-                    const int src = ds4_session_eval(act[b], tokens[b],
-                                                     err, sizeof(err));
-                    if (b == TEST_FAULT_FAIL_LANE) {
-                        TEST_ASSERT(src != 0);
-                        TEST_ASSERT(ds4_session_pos(act[b]) == pos_before[b]);
-                        continue;
-                    }
-                    TEST_ASSERT(src == 0);
-                    if (src != 0) { ready = false; break; }
-                    const float *want = ref +
-                        ((size_t)step * TEST_FAULT_LANES + act_id[b]) * (size_t)vocab;
-                    TEST_ASSERT(ds4_session_copy_logits(act[b], got, vocab) == vocab);
-                    TEST_ASSERT(memcmp(got, want, (size_t)vocab * sizeof(*got)) == 0);
-                }
-                /* Retire the culprit, as the server does when the lane's
-                 * request finalizes with an error. */
-                for (uint32_t b = TEST_FAULT_FAIL_LANE; b + 1u < n_act; b++) {
-                    act[b] = act[b + 1u];
-                    act_id[b] = act_id[b + 1u];
-                }
-                n_act--;
-            } else {
-                if (rc != 0) {
-                    fprintf(stderr,
-                            "ds4-test: fault referee injected-run step %u failed: %s\n",
-                            step, err);
-                    TEST_ASSERT(false);
-                    ready = false;
-                    break;
-                }
-                for (uint32_t b = 0; b < n_act; b++) {
-                    TEST_ASSERT(st[b] == DS4_BATCH_LANE_OK);
-                    const float *want = ref +
-                        ((size_t)step * TEST_FAULT_LANES + act_id[b]) * (size_t)vocab;
-                    TEST_ASSERT(ds4_session_copy_logits(act[b], got, vocab) == vocab);
-                    TEST_ASSERT(memcmp(got, want, (size_t)vocab * sizeof(*got)) == 0);
-                }
-            }
-        }
-        if (ready) {
-            fprintf(stderr,
-                    "ds4-test: fault referee: culprit lane isolated at step %u, "
-                    "%u survivors bitwise-identical across %u steps\n",
-                    TEST_FAULT_FAIL_STEP, n_act, TEST_FAULT_STEPS);
-        }
-    }
-    unsetenv("DS4_TEST_DECODE_BATCH_FAIL");
-    if (!ready) goto cleanup;
-
-    /* "grow" mode: a pre-flight rejection is stateless for every lane, the
-     * culprit included — after a spurious rejection all lanes recover through
-     * the singleton path with reference-identical logits. */
-    for (uint32_t i = 0; i < TEST_FAULT_LANES && ready; i++) {
-        ready = test_metal_batch_restore(session[i], &base[i], "fault grow reset");
-    }
-    if (ready) {
-        TEST_ASSERT(setenv("DS4_TEST_DECODE_BATCH_FAIL", "2:0:grow", 1) == 0);
-        ds4_session *lanes[TEST_FAULT_LANES];
-        int tokens[TEST_FAULT_LANES];
-        int pos_before[TEST_FAULT_LANES];
-        ds4_batch_lane_status st[TEST_FAULT_LANES];
-        for (uint32_t b = 0; b < TEST_FAULT_LANES; b++) {
-            lanes[b] = session[b];
-            tokens[b] = ds4_session_argmax(session[b]);
-            pos_before[b] = ds4_session_pos(session[b]);
-        }
-        err[0] = '\0';
-        TEST_ASSERT(ds4_session_eval_batch_status(lanes, tokens, TEST_FAULT_LANES,
-                                                  st, err, sizeof(err)) != 0);
-        unsetenv("DS4_TEST_DECODE_BATCH_FAIL");
-        for (uint32_t b = 0; b < TEST_FAULT_LANES; b++) {
-            TEST_ASSERT(st[b] == (b == 2u ? DS4_BATCH_LANE_REJECTED :
-                                            DS4_BATCH_LANE_UNTOUCHED));
-            TEST_ASSERT(ds4_session_pos(session[b]) == pos_before[b]);
-        }
-        for (uint32_t b = 0; ready && b < TEST_FAULT_LANES; b++) {
-            err[0] = '\0';
-            TEST_ASSERT(ds4_session_eval(session[b], tokens[b],
-                                         err, sizeof(err)) == 0);
-            const float *want = ref + (size_t)b * (size_t)vocab;  /* step 0 */
-            TEST_ASSERT(ds4_session_copy_logits(session[b], got, vocab) == vocab);
-            TEST_ASSERT(memcmp(got, want, (size_t)vocab * sizeof(*got)) == 0);
-        }
-    }
-    if (!ready) goto cleanup;
-
-    /* "inflight" mode: a post-submission backend failure taints every lane —
-     * all invalidated, all reported FAILED.  This is the one failure class
-     * whose blast radius is legitimately the whole batch. */
-    for (uint32_t i = 0; i < TEST_FAULT_LANES && ready; i++) {
-        ready = test_metal_batch_restore(session[i], &base[i], "fault inflight reset");
-    }
-    if (ready) {
-        TEST_ASSERT(setenv("DS4_TEST_DECODE_BATCH_FAIL", "0:0:inflight", 1) == 0);
-        ds4_session *lanes[TEST_FAULT_LANES];
-        int tokens[TEST_FAULT_LANES];
-        ds4_batch_lane_status st[TEST_FAULT_LANES];
-        for (uint32_t b = 0; b < TEST_FAULT_LANES; b++) {
-            lanes[b] = session[b];
-            tokens[b] = ds4_session_argmax(session[b]);
-        }
-        err[0] = '\0';
-        TEST_ASSERT(ds4_session_eval_batch_status(lanes, tokens, TEST_FAULT_LANES,
-                                                  st, err, sizeof(err)) != 0);
-        unsetenv("DS4_TEST_DECODE_BATCH_FAIL");
-        for (uint32_t b = 0; b < TEST_FAULT_LANES; b++) {
-            TEST_ASSERT(st[b] == DS4_BATCH_LANE_FAILED);
-            TEST_ASSERT(ds4_session_pos(session[b]) == 0);
-        }
-    }
-    if (!ready) goto cleanup;
-
-    /* "sticky" mode: one SESSION is persistently rejected on every batch it
-     * appears in (its singleton evals still succeed) — the engine-level
-     * contract behind the server's batch-exclusion handling.  Rejection must
-     * repeat while the session is batched, vanish when it is not, leave the
-     * singleton path working, and disarm when the variable is unset. */
-    for (uint32_t i = 0; i < TEST_FAULT_LANES && ready; i++) {
-        ready = test_metal_batch_restore(session[i], &base[i], "fault sticky reset");
-    }
-    if (ready) {
-        TEST_ASSERT(setenv("DS4_TEST_DECODE_BATCH_FAIL", "0:0:sticky", 1) == 0);
-        ds4_session *lanes[TEST_FAULT_LANES];
-        int tokens[TEST_FAULT_LANES];
-        int pos_before[TEST_FAULT_LANES];
-        ds4_batch_lane_status st[TEST_FAULT_LANES];
-        for (uint32_t b = 0; b < TEST_FAULT_LANES; b++) {
-            lanes[b] = session[b];
-            tokens[b] = ds4_session_argmax(session[b]);
-            TEST_ASSERT(tokens[b] == ref_tokens[0][b]);
-            pos_before[b] = ds4_session_pos(session[b]);
-        }
-        /* Two batches containing the sticky session: rejected both times. */
-        for (uint32_t attempt = 0; attempt < 2; attempt++) {
-            err[0] = '\0';
-            TEST_ASSERT(ds4_session_eval_batch_status(lanes, tokens,
-                                                      TEST_FAULT_LANES, st,
-                                                      err, sizeof(err)) != 0);
-            for (uint32_t b = 0; b < TEST_FAULT_LANES; b++) {
-                TEST_ASSERT(st[b] == (b == 0u ? DS4_BATCH_LANE_REJECTED :
-                                                DS4_BATCH_LANE_UNTOUCHED));
-                TEST_ASSERT(ds4_session_pos(session[b]) == pos_before[b]);
-            }
-        }
-        /* A batch without the sticky session succeeds bitwise. */
-        err[0] = '\0';
-        TEST_ASSERT(ds4_session_eval_batch_status(lanes + 1, tokens + 1,
-                                                  TEST_FAULT_LANES - 1u, st,
-                                                  err, sizeof(err)) == 0);
-        for (uint32_t b = 1; ready && b < TEST_FAULT_LANES; b++) {
-            TEST_ASSERT(st[b - 1u] == DS4_BATCH_LANE_OK);
-            const float *want = ref + (size_t)b * (size_t)vocab;  /* step 0 */
-            TEST_ASSERT(ds4_session_copy_logits(session[b], got, vocab) == vocab);
-            TEST_ASSERT(memcmp(got, want, (size_t)vocab * sizeof(*got)) == 0);
-        }
-        /* The sticky session's singleton eval is unaffected. */
-        err[0] = '\0';
-        TEST_ASSERT(ds4_session_eval(session[0], tokens[0],
-                                     err, sizeof(err)) == 0);
-        TEST_ASSERT(ds4_session_copy_logits(session[0], got, vocab) == vocab);
-        TEST_ASSERT(memcmp(got, ref, (size_t)vocab * sizeof(*got)) == 0);
-        unsetenv("DS4_TEST_DECODE_BATCH_FAIL");
-        /* After unset the marker disarms: the full set batches again. */
-        for (uint32_t b = 0; b < TEST_FAULT_LANES; b++) {
-            tokens[b] = ds4_session_argmax(session[b]);
-            TEST_ASSERT(tokens[b] == ref_tokens[1][b]);
-        }
-        err[0] = '\0';
-        TEST_ASSERT(ds4_session_eval_batch_status(lanes, tokens,
-                                                  TEST_FAULT_LANES, st,
-                                                  err, sizeof(err)) == 0);
-        for (uint32_t b = 0; ready && b < TEST_FAULT_LANES; b++) {
-            TEST_ASSERT(st[b] == DS4_BATCH_LANE_OK);
-            const float *want = ref +
-                ((size_t)1 * TEST_FAULT_LANES + b) * (size_t)vocab;
-            TEST_ASSERT(ds4_session_copy_logits(session[b], got, vocab) == vocab);
-            TEST_ASSERT(memcmp(got, want, (size_t)vocab * sizeof(*got)) == 0);
-        }
-    }
-
-cleanup:
-    unsetenv("DS4_TEST_DECODE_BATCH_FAIL");
-    for (uint32_t i = 0; i < TEST_FAULT_LANES; i++) {
-        ds4_session_snapshot_free(&base[i]);
-        ds4_session_free(session[i]);
-    }
-    free(ref);
-    free(got);
-}
-
-#define TEST_INTERLEAVE_DECODE_LANES 3u
-
-typedef struct {
-    ds4_session *decode_lane[TEST_INTERLEAVE_DECODE_LANES];
-    uint32_t n_decode;
-    uint32_t fired;
-} test_interleave_yield_ctx;
-
-/* Mimics worker_prefill_yield()/worker_decode_round() (ds4_server.c): fires
- * between chunks of the session under ds4_session_set_yield(), with no GPU
- * command batch open, and drives real decode steps -- the same batched-eval
- * entry point the server uses -- on other sessions before returning control
- * to the chunk loop. */
-static void test_interleave_yield(void *ud, double last_chunk_seconds) {
-    (void)last_chunk_seconds;
-    test_interleave_yield_ctx *ctx = ud;
-    ctx->fired++;
-    if (ctx->n_decode == 0) return;
-    int tokens[TEST_INTERLEAVE_DECODE_LANES];
-    for (uint32_t i = 0; i < ctx->n_decode; i++) {
-        tokens[i] = ds4_session_argmax(ctx->decode_lane[i]);
-    }
-    char err[160] = {0};
-    if (ctx->n_decode >= 2) {
-        ds4_batch_lane_status st[TEST_INTERLEAVE_DECODE_LANES];
-        ds4_session_eval_batch_status(ctx->decode_lane, tokens, ctx->n_decode,
-                                      st, err, sizeof(err));
-    } else {
-        ds4_session_eval(ctx->decode_lane[0], tokens[0], err, sizeof(err));
-    }
-}
-
-/* Interleave referee: a chunked prefill's logits and full serialized session
- * state must come out bitwise-identical whether or not OTHER sessions run
- * real decode-batch steps between its chunks. DS4_METAL_PREFILL_CHUNK is
- * forced small so a modest fixture prompt crosses several chunk boundaries
- * without the multi-minute wall time a real cold long-context prefill would
- * take -- the boundary mechanics being tested (chunk loop yield, comp-KV
- * pre-grow, batch_* scratch pool lifetime) are the same at any chunk size. */
-static void test_metal_prefill_interleave_referee(void) {
-    ds4_engine *engine = test_get_engine(false);
-    if (!engine) return;
-    if (ds4_engine_has_mtp(engine) || test_env_bool("DS4_TEST_SSD_STREAMING")) {
-        fprintf(stderr,
-                "ds4-test: metal-prefill-interleave skipped (requires non-streaming Metal with MTP disabled)\n");
-        return;
-    }
-
-    char *saved_chunk = test_save_env("DS4_METAL_PREFILL_CHUNK");
-    TEST_ASSERT(setenv("DS4_METAL_PREFILL_CHUNK", "64", 1) == 0);
-
-    const int vocab = ds4_engine_vocab_size(engine);
-    TEST_ASSERT(vocab > 0);
-    bool ready = vocab > 0;
-
-    ds4_session *decode_lane[TEST_INTERLEAVE_DECODE_LANES] = {0};
-    ds4_session *big = NULL;
-    ds4_tokens big_prompt = {0};
-    float *baseline_logits = NULL, *interleaved_logits = NULL;
-    ds4_session_snapshot baseline_snap = {0}, interleaved_snap = {0};
-    char err[160] = {0};
-
-    static const char *subjects[TEST_INTERLEAVE_DECODE_LANES] = {
-        "quartz", "raven", "sable",
-    };
-    for (uint32_t i = 0; ready && i < TEST_INTERLEAVE_DECODE_LANES; i++) {
-        TEST_ASSERT(ds4_session_create(&decode_lane[i], engine, 256) == 0);
-        if (!decode_lane[i]) { ready = false; break; }
-        char prompt_text[256];
-        snprintf(prompt_text, sizeof(prompt_text),
-                 "Return the word %s and then one short sentence about it.",
-                 subjects[i]);
-        ds4_tokens prompt = {0};
-        ds4_encode_chat_prompt(engine, "", prompt_text, DS4_THINK_NONE, &prompt);
-        TEST_ASSERT(prompt.len > 0 && prompt.len < 200);
-        if (prompt.len <= 0 || prompt.len >= 200 ||
-            ds4_session_sync(decode_lane[i], &prompt, err, sizeof(err)) != 0) {
-            fprintf(stderr,
-                    "ds4-test: prefill-interleave decode lane %u fixture failed: %s\n",
-                    i, err);
-            TEST_ASSERT(false);
-            ready = false;
-        }
-        ds4_tokens_free(&prompt);
-    }
-    if (!ready) goto cleanup;
-
-    TEST_ASSERT(ds4_session_create(&big, engine, 2048) == 0);
-    if (!big) { ready = false; goto cleanup; }
-    {
-        char big_text[4096];
-        int used = 0;
-        for (int r = 0; r < 60 && used < (int)sizeof(big_text) - 96; r++) {
-            used += snprintf(big_text + used, (size_t)(sizeof(big_text) - (size_t)used),
-                             "Paragraph %d of the prefill interleave referee fixture text. ",
-                             r);
-        }
-        ds4_encode_chat_prompt(engine, "", big_text, DS4_THINK_NONE, &big_prompt);
-        /* Must clear several 64-token chunks so the chunk loop's yield fires
-         * more than once; must stay under the session's ctx_size. */
-        TEST_ASSERT(big_prompt.len > 300 && big_prompt.len < 1800);
-        if (big_prompt.len <= 300 || big_prompt.len >= 1800) {
-            ready = false;
-            goto cleanup;
-        }
-    }
-
-    baseline_logits = malloc((size_t)vocab * sizeof(float));
-    interleaved_logits = malloc((size_t)vocab * sizeof(float));
-    TEST_ASSERT(baseline_logits && interleaved_logits);
-    if (!baseline_logits || !interleaved_logits) { ready = false; goto cleanup; }
-
-    /* Baseline: uninterrupted -- no yield armed, so this is exactly today's
-     * chunked-prefill behavior. */
-    err[0] = '\0';
-    if (ds4_session_sync(big, &big_prompt, err, sizeof(err)) != 0) {
-        fprintf(stderr, "ds4-test: prefill-interleave baseline sync failed: %s\n", err);
-        TEST_ASSERT(false);
-        ready = false;
-        goto cleanup;
-    }
-    TEST_ASSERT(ds4_session_copy_logits(big, baseline_logits, vocab) == vocab);
-    TEST_ASSERT(ds4_session_save_snapshot(big, &baseline_snap, err, sizeof(err)) == 0);
-    ds4_session_free(big);
-    big = NULL;
-
-    /* Interleaved: a fresh session, the identical prompt, but with the yield
-     * hook armed so real decode-batch steps for the other lanes run between
-     * every chunk. */
-    TEST_ASSERT(ds4_session_create(&big, engine, 2048) == 0);
-    if (!big) { ready = false; goto cleanup; }
-    {
-        test_interleave_yield_ctx yctx = {0};
-        yctx.n_decode = TEST_INTERLEAVE_DECODE_LANES;
-        for (uint32_t i = 0; i < TEST_INTERLEAVE_DECODE_LANES; i++) {
-            yctx.decode_lane[i] = decode_lane[i];
-        }
-        ds4_session_set_yield(big, test_interleave_yield, &yctx);
-        err[0] = '\0';
-        const int rc = ds4_session_sync(big, &big_prompt, err, sizeof(err));
-        ds4_session_set_yield(big, NULL, NULL);
-        if (rc != 0) {
-            fprintf(stderr, "ds4-test: prefill-interleave interleaved sync failed: %s\n", err);
-            TEST_ASSERT(false);
-            ready = false;
-            goto cleanup;
-        }
-        /* Sanity: confirm chunking + interleaving actually exercised more
-         * than one chunk boundary, not a degenerate single-chunk run. */
-        TEST_ASSERT(yctx.fired >= 2);
-        TEST_ASSERT(ds4_session_copy_logits(big, interleaved_logits, vocab) == vocab);
-        TEST_ASSERT(ds4_session_save_snapshot(big, &interleaved_snap, err, sizeof(err)) == 0);
-
-        TEST_ASSERT(memcmp(baseline_logits, interleaved_logits,
-                           (size_t)vocab * sizeof(float)) == 0);
-        TEST_ASSERT(baseline_snap.len == interleaved_snap.len);
-        TEST_ASSERT(baseline_snap.len > 0 && interleaved_snap.len > 0 &&
-                   memcmp(baseline_snap.ptr, interleaved_snap.ptr,
-                          (size_t)baseline_snap.len) == 0);
-        if (ready) {
-            fprintf(stderr,
-                    "ds4-test: prefill-interleave referee: %u chunk yields, "
-                    "logits + %llu-byte session state bitwise-identical to "
-                    "the uninterrupted baseline\n",
-                    yctx.fired, (unsigned long long)baseline_snap.len);
-        }
-    }
-
-cleanup:
-    ds4_session_snapshot_free(&baseline_snap);
-    ds4_session_snapshot_free(&interleaved_snap);
-    free(baseline_logits);
-    free(interleaved_logits);
-    ds4_tokens_free(&big_prompt);
-    if (big) ds4_session_free(big);
-    for (uint32_t i = 0; i < TEST_INTERLEAVE_DECODE_LANES; i++) {
-        if (decode_lane[i]) ds4_session_free(decode_lane[i]);
-    }
-    test_restore_env("DS4_METAL_PREFILL_CHUNK", saved_chunk);
-}
-#endif
 #endif
 
 static void test_server_unit_group(void) {
@@ -4468,39 +6417,31 @@ typedef struct {
     const char *name;
     const char *desc;
     test_fn fn;
-    bool opt_in_only;
 } ds4_test_entry;
 
 static const ds4_test_entry test_entries[] = {
 #ifndef DS4_NO_GPU
-    {"--long-context", "long-context", "long-context story fact-recall regression", test_long_story_fact_recall, false},
-    {"--tool-call-quality", "tool-call-quality", "model emits valid DSML tool calls", test_tool_call_quality, false},
-    {"--think-tool-recovery", "think-tool-recovery", "forced </think> recovery when a tool call starts inside thinking", test_think_tool_recovery, false},
-    {"--logprob-vectors", "logprob-vectors", "official API top-logprob vector comparison on the standard Metal path", test_official_logprob_vectors, false},
-    {"--metal-ssd-streaming-cache-pressure", "metal-ssd-streaming-cache-pressure", "Metal SSD-streaming layer-batched decode cache-pressure repro for issue #384", test_metal_ssd_streaming_cache_pressure, false},
-    {"--local-golden-vectors", "local-golden-vectors", "local top-k/logit drift regression for long Metal prefill", test_local_golden_vectors, false},
-    {"--metal-short-prefill", "metal-short-prefill", "Metal ratio-4 short prefill regression", test_metal_short_prefill_ratio4, false},
-    {"--metal-kernels", "metal-kernels", "isolated Metal kernel numeric regressions", test_metal_kernel_group, false},
-    {"--metal-tensor-equivalence", "metal-tensor-equivalence", "fast/quality Metal prompt-logit and greedy equivalence", test_metal_mpp_equivalence, false},
-    {"--streaming-decode-prefill-correctness", "streaming-decode-prefill-correctness", "streaming decode-style cold prefill drift and repeatability", test_streaming_decode_prefill_correctness, false},
-    {"--mtp-verify-depth", "mtp-verify-depth", "MTP speculative verify commits autoregressive-identical tokens at draft depth > 2", test_mtp_verify_depth, false},
-#ifdef __APPLE__
-    {"--metal-session-batch", "metal-session-batch", "engine-level singleton/batch full-logit referee (opt-in)", test_metal_session_batch_referee, true},
-    {"--metal-session-batch-timing", "metal-session-batch-timing", "thermally interleaved singleton/batch timing after exact referee (opt-in)", test_metal_session_batch_timing, true},
-    {"--metal-shared-gate-up-batch-timing", "metal-shared-gate-up-batch-timing", "interleaved fused/decomposed shared gate/up full-batch timing (opt-in)", test_metal_shared_gate_up_batch_timing, true},
-    {"--metal-session-batch-4k", "metal-session-batch-4k", "4K indexer-path singleton/batch full-logit referee (opt-in)", test_metal_session_batch_4k_referee, true},
-    {"--metal-session-batch-fault", "metal-session-batch-fault", "lane-local failure recovery referee: injected fault errors one lane, survivors bitwise-identical (opt-in)", test_metal_session_batch_fault_referee, true},
-    {"--metal-prefill-interleave", "metal-prefill-interleave", "chunked-prefill interleave referee: logits + serialized session state bitwise-identical to uninterrupted prefill with real decode steps run on other sessions between chunks (opt-in)", test_metal_prefill_interleave_referee, true},
+    {"--long-context", "long-context", "long-context story fact-recall regression", test_long_story_fact_recall},
+    {"--tool-call-quality", "tool-call-quality", "model tool call and post-result stop regression", test_tool_call_quality},
+    {"--think-tool-recovery", "think-tool-recovery", "recover a complete tool call emitted inside unclosed reasoning", test_think_tool_recovery},
+    {"--logprob-vectors", "logprob-vectors", "official API top-logprob vector comparison on the standard Metal path", test_official_logprob_vectors},
+    {"--metal-ssd-streaming-cache-pressure", "metal-ssd-streaming-cache-pressure", "Metal SSD-streaming layer-batched decode cache-pressure repro for issue #384", test_metal_ssd_streaming_cache_pressure},
+    {"--local-golden-vectors", "local-golden-vectors", "local top-k/logit drift regression for long Metal prefill", test_local_golden_vectors},
+    {"--metal-short-prefill", "metal-short-prefill", "Metal ratio-4 short prefill regression", test_metal_short_prefill_ratio4},
+    {"--metal-kernels", "metal-kernels", "isolated Metal kernel numeric regressions", test_metal_kernel_group},
+    {"--metal-tensor-equivalence", "metal-tensor-equivalence", "fast/quality Metal prompt-logit and greedy equivalence", test_metal_mpp_equivalence},
+    {"--streaming-decode-prefill-correctness", "streaming-decode-prefill-correctness", "streaming decode-style cold prefill drift and repeatability", test_streaming_decode_prefill_correctness},
+    {"--mtp-verify-depth", "mtp-verify-depth", "MTP speculative verify commits autoregressive-identical tokens at draft depth > 2", test_mtp_verify_depth},
+    {"--dspark-verify-depth", "dspark-verify-depth", "DSpark speculative verify commits autoregressive-identical tokens at draft depth > 2", test_dspark_verify_depth},
 #endif
-#endif
-    {"--server", "server", "server parser/rendering/cache unit tests", test_server_unit_group, false},
+    {"--server", "server", "server parser/rendering/cache unit tests", test_server_unit_group},
 };
 
 static void test_print_help(const char *prog) {
     printf("Usage: %s [--all | TEST...]\n\n", prog);
     puts("Tests:");
     puts("  --all");
-    puts("      Run every standard test. This is the default; opt-in tests are excluded.");
+    puts("      Run every test. This is the default, ordered from slower to faster.");
     for (size_t i = 0; i < sizeof(test_entries) / sizeof(test_entries[0]); i++) {
         printf("  %-20s %s\n", test_entries[i].flag, test_entries[i].desc);
     }
@@ -4514,15 +6455,18 @@ static void test_print_help(const char *prog) {
     puts("      Show this help.");
     puts("\nEnvironment:");
     puts("  DS4_TEST_MODEL=FILE        Model path. Default: ds4flash.gguf");
+    puts("  DS4_TEST_BACKEND=cpu       Run model tests on CPU instead of Metal/CUDA.");
     puts("  DS4_TEST_SSD_STREAMING=1   Run model tests through Metal SSD streaming.");
     puts("  DS4_TEST_SSD_STREAMING_CACHE_GB=N  Streaming routed expert cache in GiB.");
     puts("  DS4_TEST_SSD_STREAMING_CACHE_EXPERTS=N  Streaming routed expert cache count.");
     puts("  DS4_TEST_SSD_STREAMING_COLD=1  Skip streaming hot expert preload.");
     puts("  DS4_METAL_DISABLE_STREAMING_COLD_DECODE_PREFILL=1  Force canonical streamed cold prefill.");
     puts("  DS4_TEST_LONG_PROMPT=FILE  Rendered long-context story fact prompt.");
-    puts("  DS4_TEST_VECTOR_FILE=FILE  Simple official-vector fixture.");
-    puts("  DS4_TEST_LOCAL_GOLDEN_FILE=FILE  Local top-k golden-vector fixture.");
+    puts("  DS4_TEST_VECTOR_FILE=FILE  Official fixture. Default: flash-0731/official.vec.");
+    puts("  DS4_TEST_LOCAL_GOLDEN_FILE=FILE  Local fixture. Default: flash-0731/local-golden.vec.");
     puts("  DS4_TEST_MPP_EQ_CASE=NAME  Run only Tensor equivalence cases whose id contains NAME.");
+    puts("  DS4_TEST_MTP=FILE         Legacy MTP support GGUF for --mtp-verify-depth.");
+    puts("  DS4_TEST_DSPARK=FILE      DSpark support GGUF for --dspark-verify-depth.");
 }
 
 static const ds4_test_entry *test_find_entry(const char *arg) {
@@ -4577,7 +6521,7 @@ int main(int argc, char **argv) {
 
     if (run_all) {
         for (size_t i = 0; i < sizeof(test_entries) / sizeof(test_entries[0]); i++) {
-            if (!test_entries[i].opt_in_only) test_run_entry(&test_entries[i]);
+            test_run_entry(&test_entries[i]);
         }
     } else {
         for (size_t i = 0; i < sizeof(test_entries) / sizeof(test_entries[0]); i++) {
