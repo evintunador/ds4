@@ -1016,6 +1016,11 @@ While generation is active, prefill yields every 128 tokens by default.
 `--mixed-prefill-quantum N` changes that interval for testing; larger values
 reduce scheduling handoffs but can make active decoders wait longer.
 
+`GET /v1/slots` returns read-only admission telemetry for a fronting
+scheduler: session count, batching mode, per-slot occupancy and conversation
+depth, and (on macOS) the process's live physical footprint. Token counts and
+bookkeeping only — conversation content is never included.
+
 Decode batching is exact: when a native batched kernel is unavailable,
 DwarfStar runs the affected rows in a fixed order and returns the same full
 logits as separate session evaluations. The current backend behavior is:

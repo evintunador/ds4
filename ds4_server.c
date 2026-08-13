@@ -38,6 +38,9 @@
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>   /* task_info: live dirty footprint for /v1/slots */
+#endif
 
 static volatile sig_atomic_t g_stop_requested = 0;
 static volatile sig_atomic_t g_listen_fd = -1;
@@ -12724,6 +12727,71 @@ static bool send_models(server *s, int fd) {
     return ok;
 }
 
+/* GET /v1/slots: read-only admission telemetry for a fronting scheduler.
+ * Reports per-slot occupancy and conversation depth plus the process's dirty
+ * physical footprint, so an external gateway can budget lane admission
+ * against a memory allowance.  The slot scan snapshots state under s->mu
+ * (the lock that guards slot assignment); depth counters may be mid-update
+ * on a decode thread, which is acceptable for advisory telemetry — this
+ * handler must never block generation.  Token counts only; conversation
+ * content is never included. */
+static uint64_t server_phys_footprint_bytes(void) {
+#if defined(__APPLE__)
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info,
+                  &count) == KERN_SUCCESS) {
+        return (uint64_t)info.phys_footprint;
+    }
+#endif
+    return 0;  /* unavailable on this platform; clients treat 0 as unknown */
+}
+
+static bool send_slots(server *s, int fd) {
+    typedef struct {
+        bool created;
+        bool busy;
+        int pos;
+        int ctx;
+    } slot_snapshot;
+    slot_snapshot snap_static[16];
+    slot_snapshot *snap = snap_static;
+    if (s->slot_count > 16)
+        snap = xmalloc((size_t)s->slot_count * sizeof(*snap));
+
+    pthread_mutex_lock(&s->mu);
+    for (int i = 0; i < s->slot_count; i++) {
+        server_slot *sl = &s->slots[i];
+        snap[i].created = sl->session != NULL;
+        snap[i].busy = sl->busy;
+        snap[i].pos = sl->session ? ds4_session_pos(sl->session) : 0;
+        snap[i].ctx = sl->session ? ds4_session_ctx(sl->session) : s->ctx_size;
+    }
+    pthread_mutex_unlock(&s->mu);
+
+    buf b = {0};
+    buf_printf(&b, "{\"object\":\"ds4.slots\",\"sessions\":%d,\"ctx\":%d,"
+                   "\"batching\":%s,\"lane_cap\":%d,"
+                   "\"phys_footprint_bytes\":%llu,\"slots\":[",
+               s->slot_count, s->ctx_size,
+               s->batched_mode ? "true" : "false",
+               s->batched_mode ? s->slot_count : 1,
+               (unsigned long long)server_phys_footprint_bytes());
+    for (int i = 0; i < s->slot_count; i++) {
+        buf_printf(&b, "%s{\"id\":%d,\"created\":%s,\"reserved\":%s,"
+                       "\"pos\":%d,\"ctx_size\":%d}",
+                   i ? "," : "", i,
+                   snap[i].created ? "true" : "false",
+                   snap[i].busy ? "true" : "false",
+                   snap[i].pos, snap[i].ctx);
+    }
+    buf_puts(&b, "]}\n");
+    bool ok = http_response(fd, s->enable_cors, 200, "application/json", b.ptr);
+    buf_free(&b);
+    if (snap != snap_static) free(snap);
+    return ok;
+}
+
 static void client_done(server *s) {
     pthread_mutex_lock(&s->mu);
     if (s->clients > 0) s->clients--;
@@ -12847,6 +12915,11 @@ static void *client_main(void *arg) {
 
     if (!strcmp(hr.method, "GET") && !strcmp(hr.path, "/v1/models")) {
         send_models(s, fd);
+        http_request_free(&hr);
+        goto done;
+    }
+    if (!strcmp(hr.method, "GET") && !strcmp(hr.path, "/v1/slots")) {
+        send_slots(s, fd);
         http_request_free(&hr);
         goto done;
     }
@@ -14029,6 +14102,44 @@ static void test_context_length_error_uses_protocol_standard_shape(void) {
         close(sv[1]);
     }
     request_free(&a);
+}
+
+static void test_slots_endpoint_reports_admission_telemetry(void) {
+    server s;
+    memset(&s, 0, sizeof(s));
+    pthread_mutex_init(&s.mu, NULL);
+    server_slot slots[2];
+    memset(slots, 0, sizeof(slots));
+    slots[1].busy = true;
+    s.slots = slots;
+    s.slot_count = 2;
+    s.ctx_size = 4096;
+    s.batched_mode = true;
+
+    int sv[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    if (sv[0] < 0 || sv[1] < 0) {
+        pthread_mutex_destroy(&s.mu);
+        return;
+    }
+    TEST_ASSERT(send_slots(&s, sv[0]));
+    shutdown(sv[0], SHUT_WR);
+    char *out = read_socket_text(sv[1]);
+    TEST_ASSERT(strstr(out, "HTTP/1.1 200 OK") != NULL);
+    TEST_ASSERT(strstr(out, "\"object\":\"ds4.slots\"") != NULL);
+    TEST_ASSERT(strstr(out, "\"sessions\":2") != NULL);
+    TEST_ASSERT(strstr(out, "\"batching\":true") != NULL);
+    TEST_ASSERT(strstr(out, "\"lane_cap\":2") != NULL);
+    TEST_ASSERT(strstr(out, "\"id\":0,\"created\":false,\"reserved\":false")
+                != NULL);
+    TEST_ASSERT(strstr(out, "\"id\":1,\"created\":false,\"reserved\":true")
+                != NULL);
+    /* Telemetry is bookkeeping only: no prompt/completion keys may appear. */
+    TEST_ASSERT(strstr(out, "content") == NULL);
+    free(out);
+    close(sv[0]);
+    close(sv[1]);
+    pthread_mutex_destroy(&s.mu);
 }
 
 static void test_cors_headers_are_opt_in(void) {
@@ -18377,6 +18488,7 @@ static void ds4_server_unit_tests_run(void) {
     test_openai_tool_args_preserve_call_order();
     test_anthropic_thinking_and_tool_args_preserve_call_order();
     test_context_length_error_uses_protocol_standard_shape();
+    test_slots_endpoint_reports_admission_telemetry();
     test_cors_headers_are_opt_in();
     test_cors_preflight_response_is_no_content();
     test_cors_sse_headers();
