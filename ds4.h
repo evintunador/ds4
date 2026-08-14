@@ -415,6 +415,10 @@ int ds4_session_tp_spec_cycle(ds4_session *s, const int *drafts, int draft_n,
 void ds4_session_invalidate(ds4_session *s);
 void ds4_session_rewind(ds4_session *s, int pos);
 int ds4_session_pos(ds4_session *s);
+/* GPU compressed-KV bytes: physically allocated (tracks conversation depth)
+ * vs logical full-ctx capacity.  Zero for GLM/CPU sessions. */
+void ds4_session_comp_bytes(ds4_session *s, uint64_t *alloc_bytes,
+                            uint64_t *cap_bytes);
 int ds4_session_ctx(ds4_session *s);
 int ds4_session_prefill_cap(ds4_session *s);
 int ds4_engine_routed_quant_bits(ds4_engine *e);
