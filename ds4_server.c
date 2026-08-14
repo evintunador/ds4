@@ -12753,6 +12753,8 @@ static bool send_slots(server *s, int fd) {
         bool busy;
         int pos;
         int ctx;
+        uint64_t comp_alloc;
+        uint64_t comp_cap;
     } slot_snapshot;
     slot_snapshot snap_static[16];
     slot_snapshot *snap = snap_static;
@@ -12766,6 +12768,11 @@ static bool send_slots(server *s, int fd) {
         snap[i].busy = sl->busy;
         snap[i].pos = sl->session ? ds4_session_pos(sl->session) : 0;
         snap[i].ctx = sl->session ? ds4_session_ctx(sl->session) : s->ctx_size;
+        snap[i].comp_alloc = 0;
+        snap[i].comp_cap = 0;
+        if (sl->session)
+            ds4_session_comp_bytes(sl->session, &snap[i].comp_alloc,
+                                   &snap[i].comp_cap);
     }
     pthread_mutex_unlock(&s->mu);
 
@@ -12779,11 +12786,14 @@ static bool send_slots(server *s, int fd) {
                (unsigned long long)server_phys_footprint_bytes());
     for (int i = 0; i < s->slot_count; i++) {
         buf_printf(&b, "%s{\"id\":%d,\"created\":%s,\"reserved\":%s,"
-                       "\"pos\":%d,\"ctx_size\":%d}",
+                       "\"pos\":%d,\"ctx_size\":%d,"
+                       "\"comp_alloc_bytes\":%llu,\"comp_cap_bytes\":%llu}",
                    i ? "," : "", i,
                    snap[i].created ? "true" : "false",
                    snap[i].busy ? "true" : "false",
-                   snap[i].pos, snap[i].ctx);
+                   snap[i].pos, snap[i].ctx,
+                   (unsigned long long)snap[i].comp_alloc,
+                   (unsigned long long)snap[i].comp_cap);
     }
     buf_puts(&b, "]}\n");
     bool ok = http_response(fd, s->enable_cors, 200, "application/json", b.ptr);
@@ -14132,6 +14142,7 @@ static void test_slots_endpoint_reports_admission_telemetry(void) {
     TEST_ASSERT(strstr(out, "\"lane_cap\":2") != NULL);
     TEST_ASSERT(strstr(out, "\"id\":0,\"created\":false,\"reserved\":false")
                 != NULL);
+    TEST_ASSERT(strstr(out, "\"comp_alloc_bytes\":0") != NULL);
     TEST_ASSERT(strstr(out, "\"id\":1,\"created\":false,\"reserved\":true")
                 != NULL);
     /* Telemetry is bookkeeping only: no prompt/completion keys may appear. */

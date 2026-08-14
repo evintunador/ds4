@@ -67212,3 +67212,27 @@ int ds4_session_ctx(ds4_session *s) {
 int ds4_session_prefill_cap(ds4_session *s) {
     return s ? (int)s->prefill_cap : 0;
 }
+
+/* Sum the session's GPU compressed-KV bytes: physically allocated (grows
+ * lazily with conversation depth, see metal_graph_grow_comp) vs the logical
+ * full-ctx capacity.  Advisory telemetry for /v1/slots; GLM and CPU sessions
+ * report zero (their caches are structured differently). */
+void ds4_session_comp_bytes(ds4_session *s, uint64_t *alloc_bytes,
+                            uint64_t *cap_bytes) {
+    uint64_t alloc = 0, cap = 0;
+#ifndef DS4_NO_GPU
+    if (s && !ds4_session_is_cpu(s) && !ds4_session_is_glm(s)) {
+        const ds4_gpu_graph *g = &s->graph;
+        for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+            if (!g->layer_attn_comp_cache[il]) continue;
+            uint64_t row = metal_graph_attn_comp_cache_row_bytes();
+            if (g->layer_index_comp_cache[il])
+                row += (uint64_t)DS4_N_INDEXER_HEAD_DIM * sizeof(float);
+            alloc += (uint64_t)g->layer_comp_alloc[il] * row;
+            cap += (uint64_t)g->layer_comp_cap[il] * row;
+        }
+    }
+#endif
+    if (alloc_bytes) *alloc_bytes = alloc;
+    if (cap_bytes) *cap_bytes = cap;
+}
